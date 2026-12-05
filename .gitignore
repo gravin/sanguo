@@ -1,0 +1,28 @@
+# CMake, Ninja and Windows build outputs
+build/
+cmake-build-*/
+out/
+CMakeFiles/
+CMakeCache.txt
+*.obj
+*.o
+*.exe
+*.dll
+*.pdb
+*.ilk
+
+# IDE state and Python caches
+.idea/
+.vs/
+*.user
+__pycache__/
+*.pyc
+.venv/
+
+# Local game data and generated MOD exports
+.local/
+SaveData/
+/heroes-vow-trainer/MODExports/
+
+# Archived forum page kept as a local reference
+/san8r-bazhen-trainer/tools/legacy/SAN8RPK_v2_opencheattables.CT

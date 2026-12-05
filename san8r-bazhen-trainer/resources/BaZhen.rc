@@ -1,0 +1,43 @@
+#pragma code_page(65001)
+
+#include <winver.h>
+
+#include "resource.h"
+
+// 把 ico 文件嵌入 exe。IDI_BAZHEN_ICON 的数字定义在 resource.h，main.cpp
+// 用同一 ID 调用 LoadIconW，因此无需在目标电脑额外携带图标文件。
+IDI_BAZHEN_ICON ICON "bazhen.ico"
+
+// Windows 资源管理器“属性 -> 详细信息”显示的版本与产品信息。
+// 修改发布版本时应同时更新这里和 CMakeLists.txt/project、界面版本文字。
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 0,1,9,0
+ PRODUCTVERSION 0,1,9,0
+ FILEFLAGSMASK 0x3fL
+#ifdef _DEBUG
+ FILEFLAGS 0x1L
+#else
+ FILEFLAGS 0x0L
+#endif
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "CompanyName", "八阵图\0"
+            VALUE "FileDescription", "三国志8 REMAKE 威力加强版修改器\0"
+            VALUE "FileVersion", "0.1.9\0"
+            VALUE "InternalName", "BaZhen\0"
+            VALUE "OriginalFilename", "BaZhen.exe\0"
+            VALUE "ProductName", "八阵图\0"
+            VALUE "ProductVersion", "0.1.9\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END
