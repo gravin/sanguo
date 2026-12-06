@@ -5,7 +5,7 @@ from dataclasses import replace
 from tkinter import messagebox, ttk
 
 from inventory import Inventory
-from live import ATTRIBUTES, BATTLE_WEAPONS, ELEMENTS, LOADOUTS, SOULS, GameMemory
+from live import ATTRIBUTES, BATTLE_WEAPONS, CITY_FIELDS, ELEMENTS, LOADOUTS, SOULS, GameMemory
 
 
 OFFICER_TEXT_COLUMNS = {
@@ -26,6 +26,7 @@ class LiveTrainer:
         self.undo_record = None
         self.inventory = None
         self.private_troops = {}
+        self.cities = {}
         self.social_timer = None
         self.unlimited_topics = tk.BooleanVar()
         self.unlimited_gifts = tk.BooleanVar()
@@ -61,14 +62,18 @@ class LiveTrainer:
                         command=self.toggle_unlimited_social).pack(side="left", padx=(12, 0))
         ttk.Checkbutton(toolbar, text="无限送礼次数", variable=self.unlimited_gifts,
                         command=self.toggle_unlimited_social).pack(side="left", padx=8)
+        ttk.Checkbutton(toolbar, text="无限社交兴趣", variable=self.unlimited_interest,
+                        command=self.toggle_unlimited_social).pack(side="left")
         workspace = ttk.Notebook(page)
         workspace.pack(fill="both", expand=True)
         officer_page = ttk.Frame(workspace, padding=9)
         item_page = ttk.Frame(workspace, padding=9)
         troop_page = ttk.Frame(workspace, padding=9)
+        city_page = ttk.Frame(workspace, padding=9)
         workspace.add(officer_page, text="武将")
         workspace.add(item_page, text="物品")
         workspace.add(troop_page, text="私军")
+        workspace.add(city_page, text="城市")
         officer_bar = ttk.Frame(officer_page)
         officer_bar.pack(fill="x", pady=(0, 8))
         ttk.Button(officer_bar, text="刷新武将", command=lambda: self.run(self.refresh)).pack(side="left")
@@ -116,7 +121,12 @@ class LiveTrainer:
         self.make_gear_panel(gear)
         self.make_items_panel(item_page)
         self.make_troop_panel(troop_page)
-        page_refresh = {str(item_page): self.refresh_items, str(troop_page): self.refresh_private_troops}
+        self.make_city_panel(city_page)
+        page_refresh = {
+            str(item_page): self.refresh_items,
+            str(troop_page): self.refresh_private_troops,
+            str(city_page): self.refresh_cities,
+        }
 
         def refresh_current_page(_):
             refresh = page_refresh.get(workspace.select())
@@ -211,8 +221,6 @@ class LiveTrainer:
                              values=("全部", "送礼", "装备", "书籍", "消耗品", "话题"))
         kinds.pack(side="left", padx=6)
         ttk.Button(bar, text="刷新背包", command=lambda: self.run(self.refresh_items)).pack(side="left")
-        ttk.Checkbutton(bar, text="无限社交兴趣", variable=self.unlimited_interest,
-                        command=self.toggle_unlimited_social).pack(side="left", padx=(12, 0))
         ttk.Label(bar, textvariable=self.item_owner).pack(side="right")
         listing = ttk.Frame(frame)
         listing.pack(fill="both", expand=True)
@@ -231,6 +239,75 @@ class LiveTrainer:
         ttk.Button(bottom, text="添加到主角背包", command=lambda: self.run(self.add_item)).pack(side="right")
         ttk.Spinbox(bottom, from_=1, to=999, textvariable=self.item_quantity, width=6).pack(side="right", padx=8)
         ttk.Label(bottom, text="数量").pack(side="right")
+
+    def make_city_panel(self, frame):
+        ttk.Button(frame, text="刷新城市", command=lambda: self.run(self.refresh_cities)).pack(anchor="w")
+        listing = ttk.Frame(frame)
+        listing.pack(fill="both", expand=True, pady=8)
+        self.city_table = self.scrolling_table(listing, ("城市", *CITY_FIELDS))
+        for field in ("城市", *CITY_FIELDS):
+            self.city_table.heading(field, text=field)
+            self.city_table.column(field, width=125, anchor="w" if field == "城市" else "e")
+        self.city_table.bind("<<TreeviewSelect>>", self.show_city)
+        form = ttk.Frame(frame)
+        form.pack(fill="x")
+        self.city_inputs = {}
+        for field in CITY_FIELDS:
+            ttk.Label(form, text=field).pack(side="left")
+            value = tk.StringVar()
+            entry = ttk.Entry(form, textvariable=value, width=13, state="disabled")
+            entry.pack(side="left", padx=(5, 15))
+            self.city_inputs[field] = value, entry
+        self.city_write_button = ttk.Button(form, text="写入选中城市", state="disabled",
+                                            command=lambda: self.run(self.write_city))
+        self.city_write_button.pack(side="right")
+
+    def refresh_cities(self):
+        self.connected()
+        selected = self.city_table.selection()
+        self.cities = {city.identifier: city for city in self.game.owned_cities()}
+        self.city_table.delete(*self.city_table.get_children())
+        for city in self.cities.values():
+            self.city_table.insert("", "end", iid=city.identifier,
+                                   values=(city.name, *(self.city_value_text(city.values[field])
+                                                        for field in CITY_FIELDS)))
+        if selected and selected[0] in self.cities:
+            self.city_table.selection_set(selected[0])
+        self.show_city()
+        self.status.set(f"主角名下有 {len(self.cities)} 座城市。" if self.cities else "主角名下没有城市。")
+
+    @staticmethod
+    def city_value_text(value):
+        return str(round(value, 2)) if isinstance(value, float) else str(value)
+
+    def show_city(self, *_):
+        selected = self.city_table.selection()
+        city = self.cities.get(selected[0]) if selected else None
+        state = "normal" if city else "disabled"
+        for field, (value, entry) in self.city_inputs.items():
+            value.set(self.city_value_text(city.values[field]) if city else "")
+            entry.configure(state=state)
+        self.city_write_button.configure(state=state)
+
+    def write_city(self):
+        self.connected()
+        selected = self.city_table.selection()
+        if not selected or selected[0] not in self.cities:
+            raise ValueError("请先选择主角名下的城市。")
+        city = self.cities[selected[0]]
+        values = {}
+        for field, (variable, _) in self.city_inputs.items():
+            text = variable.get().strip()
+            if text == self.city_value_text(city.values[field]):
+                continue
+            parse = float if CITY_FIELDS[field][1] == "<f" else int
+            try:
+                values[field] = parse(text)
+            except ValueError:
+                raise ValueError(f"{field}请输入{'数值' if parse is float else '整数'}。") from None
+        count = self.game.set_city_values(city, values)
+        self.refresh_cities()
+        self.status.set(f"已写入「{city.name}」的 {count} 项属性。" if count else "城市属性没有变化。")
 
     def make_troop_panel(self, frame):
         bar = ttk.Frame(frame)
@@ -413,6 +490,9 @@ class LiveTrainer:
         self.inventory = None
         self.private_troops = {}
         self.troops.delete(*self.troops.get_children())
+        self.cities.clear()
+        self.city_table.delete(*self.city_table.get_children())
+        self.show_city()
         self.item_counts = {}
         self.item_owner.set("切换到物品页或点击刷新背包")
         self.render_items()
@@ -420,6 +500,8 @@ class LiveTrainer:
         self.undo_record = None
         self.identifier = None
         self.load_rows(rows)
+        if self.city_table.winfo_ismapped():
+            self.refresh_cities()
 
     def connected(self, needs_officer=False):
         if not self.game:

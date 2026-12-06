@@ -50,6 +50,13 @@ PLAYER_STATE = 0x5FD72F0
 ARMY_SETTINGS = 0x6012A30
 ARMY_CLASS = 0x6010460
 GARRISONED_PRIVATE_TROOPS = 0x108
+CITY_PROFILE = 0xD8
+CITY_FIELDS = {
+    "资金": (0x28, "<i", 2_147_483_647),
+    "军粮": (0x2C, "<i", 2_147_483_647),
+    "人口": (0x30, "<i", 2_147_483_647),
+    "治安": (0x34, "<f", 1_000),
+}
 TROOP_STRENGTH = 0x50
 TROOP_EXPERIENCE = 0x58
 TROOP_MORALE = 0x5C
@@ -121,6 +128,16 @@ class LiveOfficer:
     gender: str
     liked_topics: str
     liked_gifts: str
+
+
+@dataclass(frozen=True)
+class LiveCity:
+    identifier: str
+    name: str
+    owner: str
+    address: int
+    profile: int
+    values: dict
 
 
 @dataclass(frozen=True)
@@ -401,6 +418,59 @@ class GameMemory:
                 changes.append((address, struct.pack("<i", sent), struct.pack("<i", 0)))
         if changes and self.conversation_officer() == identifier:
             return self.commit(self.identity(identifier, location), changes)
+
+    def _player_city_owner(self):
+        player = self.string(self.pointer(self.static(PLAYER_STATE) + 0x28))
+        if player:
+            _, _, profile = self.locate(player)
+            if self.string(self.pointer(profile + 0x18)) == player:
+                return player
+        return ""
+
+    def _city_directory(self):
+        return self.dictionary(self.pointer(self.static(CITY_MANAGER) + 0x50))
+
+    def owned_cities(self):
+        player = self._player_city_owner()
+        if not player:
+            return ()
+        result = []
+        for identifier, (_, address) in self._city_directory().items():
+            profile = self.pointer(address + CITY_PROFILE)
+            if not profile or self.string(self.pointer(profile + 0x10)) != player:
+                continue
+            label = self.pointer(address + 0x10)
+            name = self.string(self.pointer(label + 0x10)) if label else identifier
+            values = {
+                field: struct.unpack(fmt, self.read(profile + offset, 4))[0]
+                for field, (offset, fmt, _) in CITY_FIELDS.items()
+            }
+            result.append(LiveCity(identifier, name, player, address, profile, values))
+        return sorted(result, key=lambda city: (city.name, city.identifier))
+
+    def set_city_values(self, city, values):
+        def still_owned():
+            player = self._player_city_owner()
+            if not player or player != city.owner:
+                return False
+            _, address = self._city_directory().get(city.identifier, (0, 0))
+            return (address == city.address
+                    and self.pointer(address + CITY_PROFILE) == city.profile
+                    and self.string(self.pointer(city.profile + 0x10)) == player)
+
+        changes = []
+        for name, value in values.items():
+            offset, fmt, maximum = CITY_FIELDS[name]
+            if not 0 <= value <= maximum:
+                raise ValueError(f"{name}请输入 0 到 {maximum} 之间的数值。")
+            before = struct.pack(fmt, city.values[name])
+            after = struct.pack(fmt, value)
+            if before != after:
+                changes.append((city.profile + offset, before, after))
+        if not still_owned():
+            raise ValueError("该城池已不在主角名下，或剧本已重新载入。请刷新城市列表。")
+        self._commit_bytes(changes, still_owned)
+        return len(changes)
 
     def private_troops(self):
         settings = self.static(ARMY_SETTINGS)
