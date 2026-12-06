@@ -644,7 +644,7 @@ class GameMemory:
         with source.open(encoding="utf-8-sig") as stream:
             return json.load(stream, strict=False)
 
-    def set_guaranteed_confession(self, enabled):
+    def confession_changes(self, enabled):
         """Change the four loaded chance formulas, including the Qixi variants."""
         originals = {row["id"]: row["formula"] for row in self._installed_rows("Formula")
                      if row.get("id") in CONFESSION_FORMULAS}
@@ -665,9 +665,7 @@ class GameMemory:
             desired = guaranteed if enabled else original
             if current != desired:
                 changes.append((formula + 0x14, current.encode("utf-16-le"), desired.encode("utf-16-le")))
-        self._commit_bytes(changes, lambda: self.pointer(slot) == table
-                           and all(self.dictionary(table).get(key) == formulas[key]
-                                   for key in CONFESSION_FORMULAS))
+        return slot, table, changes
 
     def catalog(self, kind):
         _, catalog_offset, filename = LOADOUTS[kind]

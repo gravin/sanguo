@@ -7,6 +7,7 @@ from tkinter import messagebox, ttk
 from domestic import DOMESTIC_JOBS, Domestic
 from inventory import Inventory
 from live import ATTRIBUTES, BATTLE_WEAPONS, CITY_FIELDS, ELEMENTS, LOADOUTS, SOULS, GameMemory
+from social import SocialRules
 
 
 OFFICER_TEXT_COLUMNS = {
@@ -21,6 +22,7 @@ class LiveTrainer:
     def __init__(self, root):
         self.root = root
         self.game = None
+        self.social_rules = None
         self.rows = {}
         self.identifier = None
         self.original = {}
@@ -545,11 +547,12 @@ class LiveTrainer:
             self.status.set("已勾选表白必定成功，连接游戏后自动生效。" if enabled else "表白必定成功已关闭。")
             return
         try:
-            self.game.set_guaranteed_confession(enabled)
+            self.social_rules.set_enabled(enabled)
         except (OSError, ValueError):
             self.guaranteed_confession.set(not enabled)
             raise
-        self.status.set("恋爱表白和情爱表白必定成功。" if enabled else "已恢复原来的表白成功率。")
+        self.status.set("表白必定成功。迷情酒不会被识破，也不会留下拒绝再喝的记录。"
+                        if enabled else "已恢复表白和迷情酒的原有判定。")
 
     def toggle_unlimited_social(self):
         self.stop_unlimited_social()
@@ -592,8 +595,10 @@ class LiveTrainer:
             self.finish_domestic_before_disconnect()
             if self.inventory:
                 self.inventory.finish_pending()
-            if self.game and self.game.is_running() and self.guaranteed_confession.get():
-                self.game.set_guaranteed_confession(False)
+            if self.game and self.game.is_running():
+                self.social_rules.remote.finish_pending()
+                if self.guaranteed_confession.get():
+                    self.social_rules.set_enabled(False)
         except (OSError, ValueError) as error:
             self.status.set(str(error))
             return
@@ -606,10 +611,13 @@ class LiveTrainer:
         self.finish_domestic_before_disconnect()
         if self.inventory:
             self.inventory.finish_pending()
+        if self.social_rules:
+            self.social_rules.remote.finish_pending()
         game = GameMemory(writable=True)
+        social_rules = SocialRules(game)
         try:
             rows = game.roster(self.all_officers.get())
-            game.set_guaranteed_confession(self.guaranteed_confession.get())
+            social_rules.set_enabled(self.guaranteed_confession.get())
         except (OSError, ValueError):
             game.close()
             raise
@@ -617,6 +625,7 @@ class LiveTrainer:
             self.game.close()
         self.stop_unlimited_social()
         self.game = game
+        self.social_rules = social_rules
         self.domestic = Domestic(game)
         self.domestic_cities.clear()
         self.domestic_city_box["values"] = ()

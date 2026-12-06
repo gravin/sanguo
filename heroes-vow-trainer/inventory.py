@@ -1,12 +1,11 @@
 """Current protagonist's inventory for the verified Steam build."""
 
 from dataclasses import dataclass
-import ctypes as C
-from ctypes import wintypes as W
 import json
 import struct
 
-from live import OFFICER_MANAGER, PLAYER_STATE, api, close_handle, kernel, open_process
+from live import OFFICER_MANAGER, PLAYER_STATE
+from remote import DOMAIN_GET, THREAD_ATTACH, THREAD_DETACH, RemoteRoutine
 
 
 ITEM_CLASS = 0x5F9C720
@@ -22,23 +21,10 @@ GIFTS = {
 }
 
 # On this build, the game itself uses this item factory and managed List.Insert.
-DOMAIN_GET = 0x2784E0
-THREAD_ATTACH = 0x2791E0
-THREAD_DETACH = 0x279200
 GET_ITEM_BAG = 0x3284780
 CREATE_ITEM = 0x182D0B0
 INSERT_ITEM = 0x42BAED0
 INSERT_METADATA = 0x5FBA610
-
-allocate = api(kernel, "VirtualAllocEx", C.c_void_p, W.HANDLE, C.c_void_p, C.c_size_t, W.DWORD, W.DWORD)
-protect = api(kernel, "VirtualProtectEx", W.BOOL, W.HANDLE, C.c_void_p, C.c_size_t, W.DWORD, C.POINTER(W.DWORD))
-release = api(kernel, "VirtualFreeEx", W.BOOL, W.HANDLE, C.c_void_p, C.c_size_t, W.DWORD)
-flush = api(kernel, "FlushInstructionCache", W.BOOL, W.HANDLE, C.c_void_p, C.c_size_t)
-start = api(kernel, "CreateRemoteThread", W.HANDLE, W.HANDLE, C.c_void_p, C.c_size_t,
-            C.c_void_p, C.c_void_p, W.DWORD, C.POINTER(W.DWORD))
-wait = api(kernel, "WaitForSingleObject", W.DWORD, W.HANDLE, W.DWORD)
-exit_code = api(kernel, "GetExitCodeThread", W.BOOL, W.HANDLE, C.POINTER(W.DWORD))
-
 
 @dataclass(frozen=True)
 class Item:
@@ -85,7 +71,7 @@ class Inventory:
         self.items = {}
         self.keys = {}
         self.owner = self.player()
-        self.pending = None
+        self.remote = RemoteRoutine(game)
         manager = game.static(OFFICER_MANAGER)
         directory = game.path.parent / "ThreeKingdom_Data/StreamingAssets/Json"
         for kind, (table, offset) in TABLES.items():
@@ -162,17 +148,7 @@ class Inventory:
         return sum(s[3] for s in new)
 
     def finish_pending(self):
-        if not self.pending:
-            return False
-        handle, thread, code_page, data_page = self.pending
-        if wait(thread, 0) != 0:
-            raise ValueError("上一次物品添加仍在运行，请稍后刷新。")
-        self.pending = None
-        close_handle(thread)
-        release(handle, code_page, 0, 0x8000)
-        release(handle, data_page, 0, 0x8000)
-        close_handle(handle)
-        return True
+        return self.remote.finish_pending()
 
     def insert(self, officer, key, quantity):
         m = self.game
@@ -184,44 +160,5 @@ class Inventory:
                 DOMAIN_GET, THREAD_ATTACH, THREAD_DETACH, GET_ITEM_BAG, CREATE_ITEM, INSERT_ITEM,
             )), officer, key, metadata, quantity,
         )
-        if self.finish_pending():
-            raise ValueError("上一次操作已结束，请先刷新背包确认数量。")
-
-        # Additional process rights are acquired only for the item operation.
-        handle = open_process(0x043A, False, m.pid)
-        if not handle:
-            raise C.WinError(C.get_last_error())
-        code_page = data_page = thread = None
-        try:
-            routine = item_add_routine()
-            code_page = allocate(handle, None, len(routine), 0x3000, 0x04)
-            data_page = allocate(handle, None, len(context), 0x3000, 0x04)
-            if not code_page or not data_page:
-                raise C.WinError(C.get_last_error())
-            m.write(code_page, routine)
-            m.write(data_page, context)
-            previous = W.DWORD()
-            if not protect(handle, code_page, len(routine), 0x20, C.byref(previous)):
-                raise C.WinError(C.get_last_error())
-            if not flush(handle, code_page, len(routine)):
-                raise C.WinError(C.get_last_error())
-            thread = start(handle, None, 0, code_page, data_page, 0, None)
-            if not thread:
-                raise C.WinError(C.get_last_error())
-            if wait(thread, 4000) != 0:
-                self.pending = handle, thread, code_page, data_page
-                raise ValueError("等待游戏处理物品超时，刷新背包核对后再操作。")
-            result = W.DWORD()
-            if not exit_code(thread, C.byref(result)):
-                raise C.WinError(C.get_last_error())
-            if result.value:
-                raise ValueError("游戏没有接受该物品，请刷新背包。")
-        finally:
-            if not self.pending:
-                if thread:
-                    close_handle(thread)
-                if code_page:
-                    release(handle, code_page, 0, 0x8000)
-                if data_page:
-                    release(handle, data_page, 0, 0x8000)
-                close_handle(handle)
+        if self.remote.execute(item_add_routine(), context):
+            raise ValueError("游戏没有接受该物品，请刷新背包。")

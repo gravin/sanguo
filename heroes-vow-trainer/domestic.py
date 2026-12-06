@@ -5,7 +5,7 @@ from collections import Counter
 from ctypes import wintypes as W
 import struct
 
-from inventory import (
+from remote import (
     DOMAIN_GET, THREAD_ATTACH, THREAD_DETACH, allocate, exit_code, flush,
     protect, release, start, wait,
 )
