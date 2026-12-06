@@ -64,7 +64,7 @@ class LiveTrainer:
         ttk.Button(toolbar, text="连接游戏", command=lambda: self.run(self.attach)).pack(side="left")
         ttk.Checkbutton(toolbar, text="无限互动", variable=self.unlimited_social,
                         command=self.toggle_unlimited_social).pack(side="left", padx=(12, 0))
-        ttk.Checkbutton(toolbar, text="表白必定成功", variable=self.guaranteed_confession,
+        ttk.Checkbutton(toolbar, text="表白／求婚必定成功", variable=self.guaranteed_confession,
                         command=lambda: self.run(self.toggle_guaranteed_confession)).pack(side="left", padx=(12, 0))
         workspace = ttk.Notebook(page)
         workspace.pack(fill="both", expand=True)
@@ -544,15 +544,16 @@ class LiveTrainer:
     def toggle_guaranteed_confession(self):
         enabled = self.guaranteed_confession.get()
         if self.game is None or not self.game.is_running():
-            self.status.set("已勾选表白必定成功，连接游戏后自动生效。" if enabled else "表白必定成功已关闭。")
+            self.status.set("已勾选表白／求婚必定成功，连接游戏后自动生效。"
+                            if enabled else "表白／求婚必定成功已关闭。")
             return
         try:
             self.social_rules.set_enabled(enabled)
         except (OSError, ValueError):
             self.guaranteed_confession.set(not enabled)
             raise
-        self.status.set("表白必定成功。迷情酒不会被识破，也不会留下拒绝再喝的记录。"
-                        if enabled else "已恢复表白和迷情酒的原有判定。")
+        self.status.set("表白和求婚必定成功。邀酒跳过旧记录限制，迷情酒不会被识破或留下拒喝记录。"
+                        if enabled else "已恢复表白、求婚和迷情酒的原有判定。")
 
     def toggle_unlimited_social(self):
         self.stop_unlimited_social()

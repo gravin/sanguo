@@ -45,7 +45,10 @@ PROFILE = 0x120
 INTERACTION_UI = 0x6008440
 FORMULA_MANAGER = 0x5FCFB28
 FORMULA_TABLE = 0x18
-CONFESSION_FORMULAS = ("1000208", "1000308", "1003419", "1003519")
+RELATIONSHIP_CHANCE_FORMULAS = (
+    "1000208", "1000308", "1003419", "1003519",  # 恋爱表白、情爱表白及七夕分支
+    "1012405", "1003319",                      # 求婚及七夕分支
+)
 SOCIAL_INTEREST = 0x2B8
 GIFTS_THIS_QUARTER = 0x1D0
 CITY_MANAGER = 0x6030080
@@ -644,24 +647,24 @@ class GameMemory:
         with source.open(encoding="utf-8-sig") as stream:
             return json.load(stream, strict=False)
 
-    def confession_changes(self, enabled):
-        """Change the four loaded chance formulas, including the Qixi variants."""
+    def relationship_chance_changes(self, enabled):
+        """Prepare changes to the confession and proposal rolls, including Qixi."""
         originals = {row["id"]: row["formula"] for row in self._installed_rows("Formula")
-                     if row.get("id") in CONFESSION_FORMULAS}
+                     if row.get("id") in RELATIONSHIP_CHANCE_FORMULAS}
         slot = self.static(FORMULA_MANAGER) + FORMULA_TABLE
         table = self.pointer(slot)
         formulas = self.dictionary(table)
         changes = []
-        for identifier in CONFESSION_FORMULAS:
+        for identifier in RELATIONSHIP_CHANCE_FORMULAS:
             if identifier not in formulas or identifier not in originals:
-                raise ValueError("游戏中尚未加载表白判定公式。")
+                raise ValueError("游戏中尚未加载表白和求婚判定公式。")
             formula = formulas[identifier][1]
             original = originals[identifier]
             # Keep the managed string's length and use a value above the roll's range.
             guaranteed = "101".ljust(len(original))
             current = self.string(formula)
             if current not in (original, guaranteed):
-                raise ValueError("游戏中的表白判定公式与当前版本不符。")
+                raise ValueError("游戏中的表白或求婚判定公式与当前版本不符。")
             desired = guaranteed if enabled else original
             if current != desired:
                 changes.append((formula + 0x14, current.encode("utf-16-le"), desired.encode("utf-16-le")))

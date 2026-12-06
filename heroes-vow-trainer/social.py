@@ -1,4 +1,4 @@
-"""Reversible changes to the running game's confession and wine rules."""
+"""Reversible changes to the running game's confession, proposal and wine rules."""
 
 import struct
 
@@ -20,6 +20,7 @@ WINE_DETECTION = (
 )
 SLEEPING_WINE_ONLY = "5/选择消耗品的名称/=/蒙汗酒"
 WINE_EVENTS = (
+    ("10000405", 0, ("1133008",), 0),               # Let existing incident records pass the invitation stage
     ("10062505", 0, ("1208908",), 0),               # Immediate relationship penalty
     ("10062505", 1, ("1132108", "1132508"), 0),   # Incident records that affect future invitations
     ("10013608", 0, ("1210808",), 0),               # Relationship penalty in the follow-up
@@ -46,7 +47,7 @@ class SocialRules:
     def set_enabled(self, enabled):
         self.remote.finish_pending()
         game = self.game
-        formula_slot, formulas, changes = game.confession_changes(enabled)
+        formula_slot, formulas, changes = game.relationship_chance_changes(enabled)
         conversation_slot = game.static(OFFICER_MANAGER) + CONVERSATIONS
         conversation_table = game.pointer(conversation_slot)
         conversations = game.dictionary(conversation_table)
