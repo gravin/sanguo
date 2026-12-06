@@ -32,6 +32,7 @@ class LiveTrainer:
         self.domestic_cities = {}
         self.social_timer = None
         self.unlimited_social = tk.BooleanVar(value=True)
+        self.guaranteed_confession = tk.BooleanVar(value=False)
         self.item_counts = {}
         self.item_order = ("名称", False)
         self.order = ("姓名", False)
@@ -61,6 +62,8 @@ class LiveTrainer:
         ttk.Button(toolbar, text="连接游戏", command=lambda: self.run(self.attach)).pack(side="left")
         ttk.Checkbutton(toolbar, text="无限互动", variable=self.unlimited_social,
                         command=self.toggle_unlimited_social).pack(side="left", padx=(12, 0))
+        ttk.Checkbutton(toolbar, text="表白必定成功", variable=self.guaranteed_confession,
+                        command=lambda: self.run(self.toggle_guaranteed_confession)).pack(side="left", padx=(12, 0))
         workspace = ttk.Notebook(page)
         workspace.pack(fill="both", expand=True)
         officer_page = ttk.Frame(workspace, padding=9)
@@ -536,6 +539,18 @@ class LiveTrainer:
             self.root.after_cancel(self.social_timer)
             self.social_timer = None
 
+    def toggle_guaranteed_confession(self):
+        enabled = self.guaranteed_confession.get()
+        if self.game is None or not self.game.is_running():
+            self.status.set("已勾选表白必定成功，连接游戏后自动生效。" if enabled else "表白必定成功已关闭。")
+            return
+        try:
+            self.game.set_guaranteed_confession(enabled)
+        except (OSError, ValueError):
+            self.guaranteed_confession.set(not enabled)
+            raise
+        self.status.set("恋爱表白和情爱表白必定成功。" if enabled else "已恢复原来的表白成功率。")
+
     def toggle_unlimited_social(self):
         self.stop_unlimited_social()
         if not self.unlimited_social.get():
@@ -577,6 +592,8 @@ class LiveTrainer:
             self.finish_domestic_before_disconnect()
             if self.inventory:
                 self.inventory.finish_pending()
+            if self.game and self.game.is_running() and self.guaranteed_confession.get():
+                self.game.set_guaranteed_confession(False)
         except (OSError, ValueError) as error:
             self.status.set(str(error))
             return
@@ -592,6 +609,7 @@ class LiveTrainer:
         game = GameMemory(writable=True)
         try:
             rows = game.roster(self.all_officers.get())
+            game.set_guaranteed_confession(self.guaranteed_confession.get())
         except (OSError, ValueError):
             game.close()
             raise

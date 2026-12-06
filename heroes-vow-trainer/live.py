@@ -43,6 +43,9 @@ STATIC_FIELDS = 0xB8
 ACTIVE_ROSTER = 0x08
 PROFILE = 0x120
 INTERACTION_UI = 0x6008440
+FORMULA_MANAGER = 0x5FCFB28
+FORMULA_TABLE = 0x18
+CONFESSION_FORMULAS = ("1000208", "1000308", "1003419", "1003519")
 SOCIAL_INTEREST = 0x2B8
 GIFTS_THIS_QUARTER = 0x1D0
 CITY_MANAGER = 0x6030080
@@ -636,13 +639,41 @@ class GameMemory:
         _, officer, profile = self.locate(identifier)
         return self.read_fields(self.fields(officer, profile))
 
+    def _installed_rows(self, filename):
+        source = self.path.parent / "ThreeKingdom_Data/StreamingAssets/Json" / f"{filename}.json"
+        with source.open(encoding="utf-8-sig") as stream:
+            return json.load(stream, strict=False)
+
+    def set_guaranteed_confession(self, enabled):
+        """Change the four loaded chance formulas, including the Qixi variants."""
+        originals = {row["id"]: row["formula"] for row in self._installed_rows("Formula")
+                     if row.get("id") in CONFESSION_FORMULAS}
+        slot = self.static(FORMULA_MANAGER) + FORMULA_TABLE
+        table = self.pointer(slot)
+        formulas = self.dictionary(table)
+        changes = []
+        for identifier in CONFESSION_FORMULAS:
+            if identifier not in formulas or identifier not in originals:
+                raise ValueError("游戏中尚未加载表白判定公式。")
+            formula = formulas[identifier][1]
+            original = originals[identifier]
+            # Keep the managed string's length and use a value above the roll's range.
+            guaranteed = "101".ljust(len(original))
+            current = self.string(formula)
+            if current not in (original, guaranteed):
+                raise ValueError("游戏中的表白判定公式与当前版本不符。")
+            desired = guaranteed if enabled else original
+            if current != desired:
+                changes.append((formula + 0x14, current.encode("utf-16-le"), desired.encode("utf-16-le")))
+        self._commit_bytes(changes, lambda: self.pointer(slot) == table
+                           and all(self.dictionary(table).get(key) == formulas[key]
+                                   for key in CONFESSION_FORMULAS))
+
     def catalog(self, kind):
         _, catalog_offset, filename = LOADOUTS[kind]
         root = self.static(OFFICER_MANAGER)
         catalog = self.dictionary(self.pointer(root + catalog_offset))
-        source = self.path.parent / "ThreeKingdom_Data/StreamingAssets/Json" / f"{filename}.json"
-        with source.open(encoding="utf-8-sig") as stream:
-            rows = json.load(stream, strict=False)
+        rows = self._installed_rows(filename)
 
         def weapon_requirements(row):
             for requirement in (row.get("aryWeapon") or "").split(";"):
