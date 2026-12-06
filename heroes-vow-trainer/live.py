@@ -54,6 +54,16 @@ TROOP_EXPERIENCE = 0x58
 TROOP_MORALE = 0x5C
 OFFICER_STATES = {0: "未登场", 1: "未发现", 3: "死亡"}
 WORLD_TRAVEL_TASKS = {102, 103, 104, 109, 110, 112, 113}
+OFFICER_TRAITS = 0xE8
+HATES_WINE = 4
+# Trait IDs from the current build's topic bonuses and gift events.
+TOPIC_PREFERENCES = {
+    0: "统率", 1: "武勇", 2: "智略", 42: "政略", 43: "魅力", 44: "意志",
+    3: "饮酒", 45: "旅游", 6: "娱乐", 46: "财富", 5: "情色",
+}
+GIFT_PREFERENCES = {
+    8: "书籍", 58: "衣物", 9: "马匹", 10: "武器", 57: "防具", 7: "宝物／礼物", 3: "酒",
+}
 ELEMENTS = ("金", "木", "水", "火", "土", "无")
 
 # Profile array offset, live catalog offset, installed table.
@@ -86,6 +96,8 @@ class LiveOfficer:
     status: str
     faction: str
     gender: str
+    liked_topics: str
+    liked_gifts: str
 
 
 @dataclass(frozen=True)
@@ -276,11 +288,20 @@ class GameMemory:
                 location = self.officer_location(officer, profile, cities, identifier == player_id,
                                                  identifier in companions, captive)
                 gender = {0: "男", 1: "女"}.get(self.integer(officer + 0x4C), "—")
+                topics, gifts = self.officer_preferences(officer)
                 rows.append(LiveOfficer(identifier, name, self.read_fields(fields), location,
-                                        status, factions.get(faction_id, faction_id), gender))
+                                        status, factions.get(faction_id, faction_id), gender, topics, gifts))
         if not rows:
             raise ValueError("没有找到可编辑的武将记录。")
         return rows
+
+    def officer_preferences(self, officer):
+        records = self.list(self.pointer(officer + OFFICER_TRAITS))
+        traits = {self.integer(record + 0x10) for record in records if record}
+        topics = "、".join(name for key, name in TOPIC_PREFERENCES.items()
+                          if key in traits and (key != 3 or HATES_WINE not in traits))
+        gifts = "、".join(name for key, name in GIFT_PREFERENCES.items() if key in traits)
+        return topics, gifts
 
     def officer_location(self, officer, profile, cities, is_player, companion, captive):
         if self.integer(profile + 0x30) in (0, 3):
