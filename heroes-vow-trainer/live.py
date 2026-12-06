@@ -654,7 +654,7 @@ class GameMemory:
             return json.load(stream, strict=False)
 
     def relationship_chance_changes(self, enabled):
-        """Prepare changes to the confession and proposal rolls, including Qixi."""
+        """Prepare the confession, proposal and shared-wine formula updates."""
         identifiers = (*RELATIONSHIP_CHANCE_FORMULAS, WINE_RELATION_FORMULA)
         originals = {row["id"]: row["formula"] for row in self._installed_rows("Formula")
                      if row.get("id") in identifiers}
