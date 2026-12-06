@@ -249,7 +249,7 @@ class LiveTrainer:
         for field in ("城市", *CITY_FIELDS):
             self.city_table.heading(field, text=field)
             self.city_table.column(field, width=125, anchor="w" if field == "城市" else "e")
-        self.city_table.bind("<<TreeviewSelect>>", self.show_city)
+        self.city_table.bind("<<TreeviewSelect>>", lambda _: self.run(self.show_city))
         form = ttk.Frame(frame)
         form.pack(fill="x")
         self.city_inputs = {}
@@ -262,6 +262,18 @@ class LiveTrainer:
         self.city_write_button = ttk.Button(form, text="写入选中城市", state="disabled",
                                             command=lambda: self.run(self.write_city))
         self.city_write_button.pack(side="right")
+        troops = ttk.LabelFrame(frame, text="正式部队", padding=8)
+        troops.pack(fill="both", expand=True, pady=(10, 0))
+        self.city_fill_button = ttk.Button(troops, text="补满本城正式部队", state="disabled",
+                                           command=lambda: self.run(self.fill_city_troops))
+        self.city_fill_button.pack(anchor="e", pady=(0, 5))
+        troop_listing = ttk.Frame(troops)
+        troop_listing.pack(fill="both", expand=True)
+        columns = ("部队编号", "兵种", "军政负责人", "兵力", "士气", "经验", "征兵", "训练")
+        self.city_troop_table = self.scrolling_table(troop_listing, columns)
+        for label in columns:
+            self.city_troop_table.heading(label, text=label)
+            self.city_troop_table.column(label, width=105, anchor="center")
 
     def refresh_cities(self):
         self.connected()
@@ -281,21 +293,46 @@ class LiveTrainer:
     def city_value_text(value):
         return str(round(value, 2)) if isinstance(value, float) else str(value)
 
-    def show_city(self, *_):
+    def selected_city(self):
         selected = self.city_table.selection()
-        city = self.cities.get(selected[0]) if selected else None
+        return self.cities.get(selected[0]) if selected else None
+
+    def show_city(self):
+        city = self.selected_city()
         state = "normal" if city else "disabled"
         for field, (value, entry) in self.city_inputs.items():
             value.set(self.city_value_text(city.values[field]) if city else "")
             entry.configure(state=state)
         self.city_write_button.configure(state=state)
+        self.city_fill_button.configure(state="disabled")
+        self.city_troop_table.delete(*self.city_troop_table.get_children())
+        if city is None:
+            return
+        troops = self.game.city_troops(city)
+        for troop in troops:
+            self.city_troop_table.insert("", "end", values=(
+                troop.identifier, troop.kind, troop.officer or "—", f"{troop.strength}/{troop.capacity}",
+                f"{troop.morale:.1f}/{troop.morale_limit}", f"{troop.experience}/{troop.experience_limit}",
+                "开" if troop.recruiting else "关", "开" if troop.training else "关",
+            ))
+        if troops:
+            self.city_fill_button.configure(state="normal")
+
+    def fill_city_troops(self):
+        self.connected()
+        city = self.selected_city()
+        if city is None:
+            raise ValueError("请先选择主角名下的城市。")
+        troops = self.game.fill_city_troops(city)
+        self.show_city()
+        reaches_limit = sum(not troop.needs_training for troop in troops)
+        self.status.set(f"「{city.name}」{reaches_limit}/{len(troops)} 支正式部队的兵力、士气和经验已达上限。")
 
     def write_city(self):
         self.connected()
-        selected = self.city_table.selection()
-        if not selected or selected[0] not in self.cities:
+        city = self.selected_city()
+        if city is None:
             raise ValueError("请先选择主角名下的城市。")
-        city = self.cities[selected[0]]
         values = {}
         for field, (variable, _) in self.city_inputs.items():
             text = variable.get().strip()
@@ -329,8 +366,8 @@ class LiveTrainer:
             self.domestic_table.column(name, width=width, anchor="center" if name == "人数" else "w")
         ttk.Label(
             frame, wraplength=1000,
-            text="自动分配会重新安排所选城市的分工。游戏按城内岗位需求和武将的专项能力选人，"
-                 "军政看征兵与练兵，街区管理、治安、巡访、探索和城防分别比较对应能力。建议暂停游戏后执行。",
+            text="先按游戏规则分配内政，再按未满正式部队的数量补派军政负责人。优先用空闲武将，再从多人岗位调配，"
+                 "比较统率、魅力、征兵和练兵。逐队开启征兵与训练，已满的部队无需补派。建议暂停游戏后执行。",
         ).pack(anchor="w")
 
     def refresh_domestic(self):
@@ -355,6 +392,13 @@ class LiveTrainer:
         for job, names in jobs.items():
             label = DOMESTIC_JOBS.get(job, f"岗位 {job}" if job else "未分配内政")
             self.domestic_table.insert("", "end", values=(label, len(names), "、".join(names) or "—"))
+        for troop in self.game.city_troops(city):
+            recruit = "开" if troop.recruiting else "关"
+            train = "开" if troop.training else "关"
+            self.domestic_table.insert("", "end", values=(
+                f"{troop.kind} #{troop.identifier}", int(bool(troop.officer)),
+                f"{troop.officer or '未派负责人'}　征兵 {recruit}　训练 {train}",
+            ))
         if not self.domestic.pending:
             self.auto_staff_button.configure(state="normal")
 
@@ -366,19 +410,22 @@ class LiveTrainer:
         self.domestic.auto_staff(city)
         self.auto_staff_button.configure(state="disabled")
         self.status.set(f"正在为「{city.name}」分配内政。")
-        self.root.after(100, lambda: self.run(lambda: self.read_staffing_result(city.name)))
+        self.root.after(100, lambda: self.run(lambda: self.read_staffing_result(city)))
 
-    def read_staffing_result(self, city_name):
+    def read_staffing_result(self, city):
         try:
             complete = self.domestic.finish_pending()
         except (OSError, ValueError):
             self.refresh_domestic()
             raise
         if complete:
+            troops = self.game.city_troops(city)
+            needs_work = [troop for troop in troops if troop.needs_training]
+            assigned = sum(bool(troop.officer and troop.recruiting and troop.training) for troop in needs_work)
             self.refresh_domestic()
-            self.status.set(f"「{city_name}」已执行自动分配，表格已更新为游戏中的实际分工。")
+            self.status.set(f"「{city.name}」已更新实际分工，{assigned}/{len(needs_work)} 支待补正式部队已安排征兵和训练。")
         else:
-            self.root.after(200, lambda: self.run(lambda: self.read_staffing_result(city_name)))
+            self.root.after(200, lambda: self.run(lambda: self.read_staffing_result(city)))
 
     def finish_domestic_before_disconnect(self):
         if self.domestic and self.domestic.pending:

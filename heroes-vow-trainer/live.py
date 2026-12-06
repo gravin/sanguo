@@ -51,6 +51,7 @@ ARMY_SETTINGS = 0x6012A30
 ARMY_CLASS = 0x6010460
 GARRISONED_PRIVATE_TROOPS = 0x108
 CITY_PROFILE = 0xD8
+CITY_TROOPS = 0x40
 CITY_FIELDS = {
     "资金": (0x28, "<i", 2_147_483_647),
     "军粮": (0x2C, "<i", 2_147_483_647),
@@ -60,6 +61,9 @@ CITY_FIELDS = {
 TROOP_STRENGTH = 0x50
 TROOP_EXPERIENCE = 0x58
 TROOP_MORALE = 0x5C
+TROOP_RECRUIT = 0x48
+TROOP_TRAIN = 0x49
+EMPTY_GAME_STRING = 0x6021788
 OFFICER_STATES = {0: "未登场", 1: "未发现", 3: "死亡"}
 WORLD_TRAVEL_TASKS = {102, 103, 104, 109, 110, 112, 113}
 OFFICER_TRAITS = 0xE8
@@ -141,7 +145,7 @@ class LiveCity:
 
 
 @dataclass(frozen=True)
-class LivePrivateTroop:
+class LiveTroop:
     city_id: str
     identifier: int
     address: int
@@ -154,6 +158,14 @@ class LivePrivateTroop:
     experience_limit: int
     morale: float
     morale_limit: int
+    recruiting: bool = False
+    training: bool = False
+    officer_id: str = ""
+
+    @property
+    def needs_training(self):
+        return (self.strength < self.capacity or self.experience < self.experience_limit
+                or self.morale < self.morale_limit)
 
 
 def game_process():
@@ -448,16 +460,16 @@ class GameMemory:
             result.append(LiveCity(identifier, name, player, address, profile, values))
         return sorted(result, key=lambda city: (city.name, city.identifier))
 
-    def set_city_values(self, city, values):
-        def still_owned():
-            player = self._player_city_owner()
-            if not player or player != city.owner:
-                return False
-            _, address = self._city_directory().get(city.identifier, (0, 0))
-            return (address == city.address
-                    and self.pointer(address + CITY_PROFILE) == city.profile
-                    and self.string(self.pointer(city.profile + 0x10)) == player)
+    def owns_city(self, city):
+        player = self._player_city_owner()
+        if not player or player != city.owner:
+            return False
+        _, address = self._city_directory().get(city.identifier, (0, 0))
+        return (address == city.address
+                and self.pointer(address + CITY_PROFILE) == city.profile
+                and self.string(self.pointer(city.profile + 0x10)) == player)
 
+    def set_city_values(self, city, values):
         changes = []
         for name, value in values.items():
             offset, fmt, maximum = CITY_FIELDS[name]
@@ -467,23 +479,40 @@ class GameMemory:
             after = struct.pack(fmt, value)
             if before != after:
                 changes.append((city.profile + offset, before, after))
-        if not still_owned():
+        if not self.owns_city(city):
             raise ValueError("该城池已不在主角名下，或剧本已重新载入。请刷新城市列表。")
-        self._commit_bytes(changes, still_owned)
+        self._commit_bytes(changes, lambda: self.owns_city(city))
         return len(changes)
 
-    def private_troops(self):
+    def _troop_limits(self):
         settings = self.static(ARMY_SETTINGS)
         capacity = self.integer(settings + 0x2C)
         experience_limit, morale_limit = struct.unpack("<ii", self.read(settings + 0x18, 8))
         if min(capacity, experience_limit, morale_limit) <= 0:
             raise ValueError("当前剧本没有可用的部队编制或训练上限。")
+        return capacity, experience_limit, morale_limit
+
+    def _read_troop(self, city_id, city_name, address, officers, limits):
+        capacity, experience_limit, morale_limit = limits
+        kind = self.pointer(address + 0x38)
+        officer_id = self.string(self.pointer(address + 0x40))
+        officer = officers.get(officer_id, (0, 0))[1]
+        strength, experience, morale = struct.unpack("<i4xif", self.read(address + TROOP_STRENGTH, 16))
+        recruiting, training = self.read(address + TROOP_RECRUIT, 2)
+        return LiveTroop(
+            city_id, self.integer(address + 0x28), address, city_name,
+            self.string(self.pointer(kind + 0x28)) if kind else "未知兵种",
+            self.string(self.pointer(officer + 0x38)) if officer else "",
+            strength, capacity, experience, experience_limit, morale, morale_limit,
+            recruiting == 1, training == 1, officer_id,
+        )
+
+    def private_troops(self):
+        limits = self._troop_limits()
         army_class = self.pointer(self.base + ARMY_CLASS)
-        manager = self.static(CITY_MANAGER)
-        cities = self.dictionary(self.pointer(manager + 0x50))
         officers = self.dictionary(self.pointer(self.static(OFFICER_MANAGER) + ACTIVE_ROSTER))
         rows = []
-        for city_id, (_, city) in cities.items():
+        for city_id, (_, city) in self._city_directory().items():
             for address in self.list(self.pointer(city + GARRISONED_PRIVATE_TROOPS)):
                 if not address or self.pointer(address) != army_class:
                     raise ValueError("私军部队的数据布局已变化。")
@@ -492,18 +521,69 @@ class GameMemory:
                 if self.string(self.pointer(address + 0x20)) != city_id:
                     continue
                 city_label = self.pointer(city + 0x10)
-                kind = self.pointer(address + 0x38)
-                officer_id = self.string(self.pointer(address + 0x40))
-                officer = officers.get(officer_id, (0, 0))[1]
-                strength, experience, morale = struct.unpack("<i4xif", self.read(address + TROOP_STRENGTH, 16))
-                rows.append(LivePrivateTroop(
-                    city_id, self.integer(address + 0x28), address,
-                    self.string(self.pointer(city_label + 0x10)) if city_label else city_id,
-                    self.string(self.pointer(kind + 0x28)) if kind else "未知兵种",
-                    self.string(self.pointer(officer + 0x38)) if officer else "",
-                    strength, capacity, experience, experience_limit, morale, morale_limit,
-                ))
+                city_name = self.string(self.pointer(city_label + 0x10)) if city_label else city_id
+                rows.append(self._read_troop(city_id, city_name, address, officers, limits))
         return rows
+
+    def _city_troop_addresses(self, city):
+        if not self.owns_city(city):
+            raise ValueError("该城池已不在主角名下。请刷新城市列表。")
+        army_class = self.pointer(self.base + ARMY_CLASS)
+        addresses = []
+        for address in self.list(self.pointer(city.profile + CITY_TROOPS)):
+            if not address or self.pointer(address) != army_class:
+                raise ValueError("正式部队的数据布局已变化。")
+            if (self.read(address + 0x10, 1) == b"\x00"
+                    and self.string(self.pointer(address + 0x18)) == city.owner
+                    and self.string(self.pointer(address + 0x20)) == city.identifier):
+                addresses.append(address)
+        return tuple(addresses)
+
+    def city_troops(self, city):
+        addresses = self._city_troop_addresses(city)
+        limits = self._troop_limits()
+        officers = self.dictionary(self.pointer(self.static(OFFICER_MANAGER) + ACTIVE_ROSTER))
+        return [self._read_troop(city.identifier, city.name, address, officers, limits)
+                for address in addresses]
+
+    def _commit_city_troops(self, city, troops, changes):
+        expected = {troop.address: troop.identifier for troop in troops}
+
+        def still_owned():
+            if not self.owns_city(city):
+                return False
+            addresses = set(self._city_troop_addresses(city))
+            return expected.keys() <= addresses and all(
+                self.integer(address + 0x28) == identifier for address, identifier in expected.items()
+            )
+
+        if not still_owned():
+            raise ValueError("正式部队或城市归属已变化。请刷新后再试。")
+        self._commit_bytes(changes, still_owned)
+
+    def fill_city_troops(self, city):
+        troops = self.city_troops(city)
+        changes = [change for troop in troops for change in self._troop_fill_changes(troop)]
+        self._commit_city_troops(city, troops, changes)
+        return self.city_troops(city)
+
+    def enable_city_training(self, city, release_manual_units=False):
+        troops = self.city_troops(city)
+        changes = []
+        for troop in troops:
+            address = troop.address + TROOP_RECRUIT
+            before = self.read(address, TROOP_TRAIN - TROOP_RECRUIT + 1)
+            if before != b"\x01\x01":
+                changes.append((address, before, b"\x01\x01"))
+            if release_manual_units and troop.needs_training and troop.officer_id == city.owner:
+                assignment = troop.address + 0x40
+                before = self.read(assignment, 8)
+                if self.string(struct.unpack("<Q", before)[0]) == city.owner:
+                    empty = self.pointer(self.base + EMPTY_GAME_STRING)
+                    if not empty or self.string(empty):
+                        raise ValueError("游戏的部队负责人字段尚未初始化。")
+                    changes.append((assignment, before, struct.pack("<Q", empty)))
+        self._commit_city_troops(city, troops, changes)
 
     def fill_private_troop(self, selected):
         def find_selected():
@@ -514,11 +594,16 @@ class GameMemory:
         troop = find_selected()
         if troop is None:
             raise ValueError("这支私军已离开驻地或剧本已重新载入，请刷新列表。")
+        self._commit_bytes(self._troop_fill_changes(troop), lambda: find_selected() is not None)
+        return troop
+
+    @staticmethod
+    def _troop_fill_changes(troop):
         if not 0 <= troop.strength <= troop.capacity:
             raise ValueError("部队兵力超出当前编制范围，请先核对游戏中的数据。")
         if troop.experience < 0 or not isfinite(troop.morale) or troop.morale < 0:
             raise ValueError("部队训练数值异常，请先核对游戏中的数据。")
-        changes = [
+        return [
             (troop.address + offset, struct.pack(fmt, value), struct.pack(fmt, limit))
             for offset, fmt, value, limit in (
                 (TROOP_STRENGTH, "<i", troop.strength, troop.capacity),
@@ -526,8 +611,6 @@ class GameMemory:
                 (TROOP_MORALE, "<f", troop.morale, troop.morale_limit),
             ) if value < limit
         ]
-        self._commit_bytes(changes, lambda: find_selected() is not None)
-        return troop
 
     def fields(self, officer, profile):
         fields = {"金钱": officer + 0x308}
