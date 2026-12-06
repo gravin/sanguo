@@ -25,6 +25,7 @@ def api(dll, name, result, *arguments):
 
 open_process = api(kernel, "OpenProcess", W.HANDLE, W.DWORD, W.BOOL, W.DWORD)
 close_handle = api(kernel, "CloseHandle", W.BOOL, W.HANDLE)
+get_exit_code_process = api(kernel, "GetExitCodeProcess", W.BOOL, W.HANDLE, C.POINTER(W.DWORD))
 process_path = api(kernel, "QueryFullProcessImageNameW", W.BOOL, W.HANDLE, W.DWORD, W.LPWSTR, C.POINTER(W.DWORD))
 read_memory = api(kernel, "ReadProcessMemory", W.BOOL, W.HANDLE, C.c_void_p, C.c_void_p, C.c_size_t, C.POINTER(C.c_size_t))
 write_memory = api(kernel, "WriteProcessMemory", W.BOOL, W.HANDLE, C.c_void_p, C.c_void_p, C.c_size_t, C.POINTER(C.c_size_t))
@@ -65,6 +66,17 @@ GIFT_PREFERENCES = {
     8: "书籍", 58: "衣物", 9: "马匹", 10: "武器", 57: "防具", 7: "宝物／礼物", 3: "酒",
 }
 ELEMENTS = ("金", "木", "水", "火", "土", "无")
+BATTLE_WEAPONS = {
+    "0": "徒手",
+    "1": "长柄穿刺",
+    "2": "长柄挥砍",
+    "3": "短柄穿刺",
+    "4": "短柄挥砍",
+    "5": "弓箭",
+    "6": "文官武器",
+    "7": "乐器",
+    "8": "盾牌",
+}
 
 # Profile array offset, live catalog offset, installed table.
 LOADOUTS = {
@@ -85,6 +97,17 @@ class Ability:
     cost: int
     element: int
     description: str
+    weapon_requirements: tuple[tuple[str, int], ...] = ()
+    forbids_shield: bool = False
+
+    @property
+    def weapon_requirement_text(self):
+        parts = [
+            f"{weapon} ≥{minimum}" if minimum else weapon
+            for weapon, minimum in self.weapon_requirements
+        ]
+        text = " / ".join(parts) or "不限武器"
+        return f"{text}（禁用盾牌）" if self.forbids_shield else text
 
 
 @dataclass(frozen=True)
@@ -175,6 +198,11 @@ class GameMemory:
         if self.handle:
             close_handle(self.handle)
             self.handle = None
+
+    def is_running(self):
+        exit_code = W.DWORD()
+        return bool(self.handle and get_exit_code_process(self.handle, C.byref(exit_code))
+                    and exit_code.value == 259)  # STILL_ACTIVE
 
     def read(self, address, size):
         buf = C.create_string_buffer(size)
@@ -356,15 +384,16 @@ class GameMemory:
             return None
         return identifier
 
-    def refill_social_actions(self, identifier, topics, gifts):
+    def refill_social_actions(self, identifier, topics, gifts, *, social_interest=False):
         location = self.locate(identifier)
         _, officer, _ = location
         changes = []
-        if topics:
+        if topics or social_interest:
+            minimum = 3 if social_interest else 2
             address = officer + SOCIAL_INTEREST
             interest = self.integer(address)
-            if 0 <= interest < 2:
-                changes.append((address, struct.pack("<i", interest), struct.pack("<i", 2)))
+            if 0 <= interest < minimum:
+                changes.append((address, struct.pack("<i", interest), struct.pack("<i", minimum)))
         if gifts:
             address = officer + GIFTS_THIS_QUARTER
             sent = self.integer(address)
@@ -461,11 +490,20 @@ class GameMemory:
         source = self.path.parent / "ThreeKingdom_Data/StreamingAssets/Json" / f"{filename}.json"
         with source.open(encoding="utf-8-sig") as stream:
             rows = json.load(stream, strict=False)
+
+        def weapon_requirements(row):
+            for requirement in (row.get("aryWeapon") or "").split(";"):
+                weapon, _, minimum = requirement.strip().partition("/")
+                if weapon:
+                    yield BATTLE_WEAPONS.get(weapon, f"类型 {weapon}"), int(minimum or 0)
+
         result = [
             Ability(
                 row["id"], row["name"], int(row.get("level") or 0),
                 int(row.get("soulPoint") or 0), int(row.get("element") or 0),
                 row.get("description") or row.get("description2") or "",
+                tuple(weapon_requirements(row)) if kind == "武斗技" else (),
+                kind == "武斗技" and row.get("noShield") == "1",
             )
             for row in rows
             if row.get("id") in catalog and row.get("name")

@@ -5,7 +5,7 @@ from dataclasses import replace
 from tkinter import messagebox, ttk
 
 from inventory import Inventory
-from live import ATTRIBUTES, ELEMENTS, LOADOUTS, SOULS, GameMemory
+from live import ATTRIBUTES, BATTLE_WEAPONS, ELEMENTS, LOADOUTS, SOULS, GameMemory
 
 
 OFFICER_TEXT_COLUMNS = {
@@ -13,6 +13,7 @@ OFFICER_TEXT_COLUMNS = {
     "喜欢的话题": "liked_topics", "喜欢的礼物": "liked_gifts",
 }
 COLUMNS = (*OFFICER_TEXT_COLUMNS, *ATTRIBUTES, "金钱", "忠诚", *(f"{soul}重数" for soul in SOULS))
+ABILITY_COLUMNS = ("名称", "品阶", "魂点")
 
 
 class LiveTrainer:
@@ -28,6 +29,7 @@ class LiveTrainer:
         self.social_timer = None
         self.unlimited_topics = tk.BooleanVar()
         self.unlimited_gifts = tk.BooleanVar()
+        self.unlimited_interest = tk.BooleanVar()
         self.item_counts = {}
         self.item_order = ("名称", False)
         self.order = ("姓名", False)
@@ -43,6 +45,7 @@ class LiveTrainer:
         self.kind = tk.StringVar(value="武魂")
         self.slot = tk.StringVar()
         self.ability_query = tk.StringVar()
+        self.ability_weapon = tk.StringVar(value="全部")
         self.description = tk.StringVar()
 
         root.title("英雄立志传：三国志 · 实时修改器")
@@ -54,6 +57,10 @@ class LiveTrainer:
         toolbar = ttk.Frame(page)
         toolbar.pack(fill="x", pady=(0, 10))
         ttk.Button(toolbar, text="连接游戏", command=lambda: self.run(self.attach)).pack(side="left")
+        ttk.Checkbutton(toolbar, text="无限话题次数", variable=self.unlimited_topics,
+                        command=self.toggle_unlimited_social).pack(side="left", padx=(12, 0))
+        ttk.Checkbutton(toolbar, text="无限送礼次数", variable=self.unlimited_gifts,
+                        command=self.toggle_unlimited_social).pack(side="left", padx=8)
         workspace = ttk.Notebook(page)
         workspace.pack(fill="both", expand=True)
         officer_page = ttk.Frame(workspace, padding=9)
@@ -169,12 +176,22 @@ class LiveTrainer:
         self.slots.pack(fill="x", pady=(3, 8))
         ttk.Label(frame, text="搜索魂技名称或编号").pack(anchor="w")
         ttk.Entry(frame, textvariable=self.ability_query).pack(fill="x", pady=(3, 6))
+        self.weapon_filter = ttk.Frame(frame)
+        ttk.Label(self.weapon_filter, text="武器类型").pack(side="left")
+        weapons = ttk.Combobox(self.weapon_filter, textvariable=self.ability_weapon,
+                               values=("全部", "不限武器", *BATTLE_WEAPONS.values()),
+                               state="readonly", width=14)
+        weapons.pack(side="left", padx=(8, 0))
+        weapons.bind("<<ComboboxSelected>>", self.render_abilities)
         container = ttk.Frame(frame)
         container.pack(fill="both", expand=True)
-        self.abilities = self.scrolling_table(container, ("名称", "品阶", "魂点"))
-        for column, width in (("名称", 185), ("品阶", 52), ("魂点", 62)):
+        self.ability_container = container
+        self.abilities = self.scrolling_table(container, (*ABILITY_COLUMNS, "武器要求"))
+        self.abilities.configure(displaycolumns=ABILITY_COLUMNS)
+        for column, width in (("名称", 150), ("品阶", 48), ("魂点", 52), ("武器要求", 165)):
             self.abilities.heading(column, text=column)
-            self.abilities.column(column, width=width, minwidth=45, anchor="w" if column == "名称" else "e")
+            self.abilities.column(column, width=width, minwidth=45,
+                                  anchor="w" if column in {"名称", "武器要求"} else "e")
         self.abilities.bind("<<TreeviewSelect>>", self.select_ability)
         self.ability_query.trace_add("write", self.render_abilities)
         ttk.Label(frame, textvariable=self.description, wraplength=340).pack(fill="x", pady=6)
@@ -194,10 +211,8 @@ class LiveTrainer:
                              values=("全部", "送礼", "装备", "书籍", "消耗品", "话题"))
         kinds.pack(side="left", padx=6)
         ttk.Button(bar, text="刷新背包", command=lambda: self.run(self.refresh_items)).pack(side="left")
-        ttk.Checkbutton(bar, text="无限话题次数", variable=self.unlimited_topics,
+        ttk.Checkbutton(bar, text="无限社交兴趣", variable=self.unlimited_interest,
                         command=self.toggle_unlimited_social).pack(side="left", padx=(12, 0))
-        ttk.Checkbutton(bar, text="无限送礼次数", variable=self.unlimited_gifts,
-                        command=self.toggle_unlimited_social).pack(side="left", padx=8)
         ttk.Label(bar, textvariable=self.item_owner).pack(side="right")
         listing = ttk.Frame(frame)
         listing.pack(fill="both", expand=True)
@@ -323,14 +338,15 @@ class LiveTrainer:
             self.social_timer = None
         self.unlimited_topics.set(False)
         self.unlimited_gifts.set(False)
+        self.unlimited_interest.set(False)
 
     def toggle_unlimited_social(self):
         if self.social_timer is not None:
             self.root.after_cancel(self.social_timer)
             self.social_timer = None
-        if not (self.unlimited_topics.get() or self.unlimited_gifts.get()):
+        if not (self.unlimited_topics.get() or self.unlimited_gifts.get() or self.unlimited_interest.get()):
             self.stop_unlimited_social()
-            self.status.set("无限话题和无限送礼已关闭。")
+            self.status.set("无限互动已关闭。")
             return
         try:
             self.connected()
@@ -344,16 +360,22 @@ class LiveTrainer:
     def tick_unlimited_social(self):
         self.social_timer = None
         topics, gifts = self.unlimited_topics.get(), self.unlimited_gifts.get()
-        if not (topics or gifts):
+        interest = self.unlimited_interest.get()
+        if not (topics or gifts or interest):
             return
         try:
             target = self.game.conversation_officer()
             if target:
-                self.game.refill_social_actions(target, topics, gifts)
+                self.game.refill_social_actions(target, topics, gifts, social_interest=interest)
         except (OSError, ValueError) as error:
-            self.stop_unlimited_social()
-            self.status.set(f"无限互动已停止。{error}")
-            return
+            if not self.game.is_running():
+                self.stop_unlimited_social()
+                self.status.set("游戏连接已断开，无限互动已关闭。")
+                return
+            self.status.set(f"暂时无法读取对话，稍后重试。{error}")
+        else:
+            if self.status.get().startswith("暂时无法读取对话，稍后重试。"):
+                self.status.set("已恢复无限互动。")
         self.social_timer = self.root.after(400, self.tick_unlimited_social)
 
     def run(self, callback):
@@ -506,9 +528,15 @@ class LiveTrainer:
         self.status.set(f"已写入 {row.name}的 {len(record[1])} 项数值。")
 
     def show_gear(self):
+        kind = self.kind.get()
+        if kind == "武斗技":
+            self.weapon_filter.pack(fill="x", pady=(0, 6), before=self.ability_container)
+            self.abilities.configure(displaycolumns=(*ABILITY_COLUMNS, "武器要求"))
+        else:
+            self.weapon_filter.pack_forget()
+            self.abilities.configure(displaycolumns=ABILITY_COLUMNS)
         if not self.identifier:
             return
-        kind = self.kind.get()
         if kind not in self.catalogs:
             self.catalogs[kind] = {ability.identifier: ability for ability in self.game.catalog(kind)}
         catalog = self.catalogs[kind]
@@ -523,16 +551,26 @@ class LiveTrainer:
         self.render_abilities()
 
     def render_abilities(self, *_):
-        catalog = self.catalogs.get(self.kind.get(), {})
+        kind = self.kind.get()
+        catalog = self.catalogs.get(kind, {})
+        weapon_filter = self.ability_weapon.get() if kind == "武斗技" else "全部"
         query = self.ability_query.get().strip().casefold()
         self.abilities.delete(*self.abilities.get_children())
         self.ability = None
         self.description.set("")
         for ability in catalog.values():
-            if query in f"{ability.name} {ability.identifier}".casefold():
-                element = ELEMENTS[ability.element] if 0 <= ability.element < len(ELEMENTS) else "—"
-                self.abilities.insert("", "end", iid=ability.identifier,
-                                      values=(f"[{element}] {ability.name}", ability.rank, ability.cost))
+            if query not in f"{ability.name} {ability.identifier}".casefold():
+                continue
+            if weapon_filter == "不限武器" and ability.weapon_requirements:
+                continue
+            if weapon_filter not in ("全部", "不限武器") and not any(
+                weapon == weapon_filter for weapon, _ in ability.weapon_requirements
+            ):
+                continue
+            element = ELEMENTS[ability.element] if 0 <= ability.element < len(ELEMENTS) else "—"
+            self.abilities.insert("", "end", iid=ability.identifier,
+                                  values=(f"[{element}] {ability.name}", ability.rank, ability.cost,
+                                          ability.weapon_requirement_text if kind == "武斗技" else ""))
 
     def select_ability(self, _):
         selection = self.abilities.selection()
@@ -541,7 +579,10 @@ class LiveTrainer:
             if 0 <= self.ability.element < min(5, len(self.equipment)):
                 self.slots.current(self.ability.element)
             desc = self.ability.description.replace("\r", " ").replace("\n", " ").strip()
-            self.description.set(desc[:145] + ("…" if len(desc) > 145 else ""))
+            desc = desc[:145] + ("…" if len(desc) > 145 else "")
+            if self.kind.get() == "武斗技":
+                desc = f"武器要求　{self.ability.weapon_requirement_text}\n{desc}".rstrip()
+            self.description.set(desc)
 
     def equip(self):
         self.connected(True)
