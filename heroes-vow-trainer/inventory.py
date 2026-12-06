@@ -6,10 +6,9 @@ from ctypes import wintypes as W
 import json
 import struct
 
-from live import OFFICER_MANAGER, api, close_handle, kernel, open_process
+from live import OFFICER_MANAGER, PLAYER_STATE, api, close_handle, kernel, open_process
 
 
-PLAYER_STATE = 0x5FD72F0
 ITEM_CLASS = 0x5F9C720
 BAGS = range(0x310, 0x378, 8)
 TABLES = {

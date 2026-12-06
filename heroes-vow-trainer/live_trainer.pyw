@@ -1,13 +1,15 @@
 """Sortable live officer table and soul/skill equipment editor."""
 
 import tkinter as tk
+from dataclasses import replace
 from tkinter import messagebox, ttk
 
 from inventory import Inventory
-from live import ATTRIBUTES, ELEMENTS, LOADOUTS, SOULS, GameMemory, LiveOfficer
+from live import ATTRIBUTES, ELEMENTS, LOADOUTS, SOULS, GameMemory
 
 
-COLUMNS = ("姓名", *ATTRIBUTES, "金钱", "忠诚", *(f"{soul}重数" for soul in SOULS))
+OFFICER_TEXT_COLUMNS = {"姓名": "name", "所在位置": "location", "身份": "status", "势力": "faction", "性别": "gender"}
+COLUMNS = (*OFFICER_TEXT_COLUMNS, *ATTRIBUTES, "金钱", "忠诚", *(f"{soul}重数" for soul in SOULS))
 
 
 class LiveTrainer:
@@ -64,6 +66,14 @@ class LiveTrainer:
         ttk.Label(officer_bar, text="搜索姓名或编号").pack(side="left", padx=(12, 4))
         ttk.Entry(officer_bar, textvariable=self.officer_query, width=22).pack(side="left")
         self.officer_query.trace_add("write", self.render_officers)
+        self.officer_filters = {}
+        for label, field in (("身份", "status"), ("性别", "gender")):
+            value = tk.StringVar(value="全部")
+            ttk.Label(officer_bar, text=label).pack(side="left", padx=(12, 4))
+            box = ttk.Combobox(officer_bar, textvariable=value, values=("全部",), width=8, state="readonly")
+            box.pack(side="left")
+            box.bind("<<ComboboxSelected>>", self.render_officers)
+            self.officer_filters[field] = value, box
 
         panels = ttk.Panedwindow(officer_page, orient="horizontal")
         panels.pack(fill="both", expand=True)
@@ -74,8 +84,9 @@ class LiveTrainer:
         self.officers = self.scrolling_table(left, COLUMNS)
         for column in COLUMNS:
             self.officers.heading(column, text=column, command=lambda col=column: self.sort(col))
-            self.officers.column(column, width=95 if column in ("姓名", "金钱") else 60,
-                                 minwidth=48, anchor="w" if column == "姓名" else "e")
+            width = {"姓名": 95, "所在位置": 115, "势力": 85, "金钱": 95}.get(column, 60)
+            self.officers.column(column, width=width, minwidth=48,
+                                 anchor="w" if column in OFFICER_TEXT_COLUMNS else "e")
         self.officers.bind("<<TreeviewSelect>>", lambda _: self.run(self.select_officer))
 
         ttk.Label(right, textvariable=self.name, font=("Microsoft YaHei UI", 13, "bold")).pack(anchor="w")
@@ -391,6 +402,12 @@ class LiveTrainer:
 
     def load_rows(self, rows):
         self.rows = {row.identifier: row for row in rows}
+        for field, (value, box) in self.officer_filters.items():
+            options = {getattr(row, field) for row in self.rows.values()}
+            # Keep the active filter if its last match disappeared after a refresh.
+            options.add(value.get())
+            options.discard("全部")
+            box["values"] = ("全部", *sorted(options))
         if self.identifier not in self.rows:
             self.identifier = None
             self.name.set("从左侧选择武将")
@@ -406,22 +423,27 @@ class LiveTrainer:
 
     def sort(self, column):
         previous, reverse = self.order
-        self.order = column, not reverse if previous == column else column != "姓名"
+        self.order = column, not reverse if previous == column else column not in OFFICER_TEXT_COLUMNS
         self.render_officers()
 
     def render_officers(self, *_):
         selected = self.identifier
         column, reverse = self.order
         query = self.officer_query.get().strip().casefold()
+        filters = [(field, value.get()) for field, (value, _) in self.officer_filters.items()
+                   if value.get() != "全部"]
         matches = [row for row in self.rows.values()
-                   if query in f"{row.name} {row.identifier}".casefold()]
-        key = (lambda row: row.name) if column == "姓名" else (lambda row: row.values.get(column, -1))
+                   if query in f"{row.name} {row.identifier}".casefold()
+                   and all(getattr(row, field) == value for field, value in filters)]
+        text_field = OFFICER_TEXT_COLUMNS.get(column)
+        key = (lambda row: getattr(row, text_field)) if text_field else (lambda row: row.values.get(column, -1))
         self.officers.delete(*self.officers.get_children())
         for field in COLUMNS:
             arrow = (" ▼" if reverse else " ▲") if field == column else ""
             self.officers.heading(field, text=field + arrow)
         for row in sorted(matches, key=key, reverse=reverse):
-            cells = (row.name, *(row.values.get(field, "—") for field in COLUMNS[1:]))
+            cells = (*(getattr(row, field) or "—" for field in OFFICER_TEXT_COLUMNS.values()),
+                     *(row.values.get(field, "—") for field in COLUMNS[len(OFFICER_TEXT_COLUMNS):]))
             self.officers.insert("", "end", iid=row.identifier, values=cells)
         if selected and self.officers.exists(selected):
             self.officers.selection_set(selected)
@@ -457,7 +479,7 @@ class LiveTrainer:
         self.undo_record = record
         row = self.rows[self.identifier]
         self.show_officer()
-        self.rows[self.identifier] = LiveOfficer(row.identifier, row.name, self.original)
+        self.rows[self.identifier] = replace(row, values=self.original)
         self.render_officers()
         self.status.set(f"已写入 {row.name}的 {len(record[1])} 项数值。")
 

@@ -45,12 +45,15 @@ INTERACTION_UI = 0x6008440
 SOCIAL_INTEREST = 0x2B8
 GIFTS_THIS_QUARTER = 0x1D0
 CITY_MANAGER = 0x6030080
+PLAYER_STATE = 0x5FD72F0
 ARMY_SETTINGS = 0x6012A30
 ARMY_CLASS = 0x6010460
 GARRISONED_PRIVATE_TROOPS = 0x108
 TROOP_STRENGTH = 0x50
 TROOP_EXPERIENCE = 0x58
 TROOP_MORALE = 0x5C
+OFFICER_STATES = {0: "未登场", 1: "未发现", 3: "死亡"}
+WORLD_TRAVEL_TASKS = {102, 103, 104, 109, 110, 112, 113}
 ELEMENTS = ("金", "木", "水", "火", "土", "无")
 
 # Profile array offset, live catalog offset, installed table.
@@ -79,6 +82,10 @@ class LiveOfficer:
     identifier: str
     name: str
     values: dict
+    location: str
+    status: str
+    faction: str
+    gender: str
 
 
 @dataclass(frozen=True)
@@ -232,6 +239,18 @@ class GameMemory:
         active = self.dictionary(self.pointer(root + ACTIVE_ROSTER))
         if not active:
             raise ValueError("当前没有已载入的武将。")
+        player = self.static(PLAYER_STATE)
+        player_id = self.string(self.pointer(player + 0x28))
+        companions = {self.string(key) for key in self.list(self.pointer(player + 0x40))}
+        cities = {}
+        for city_id, (_, city) in self.dictionary(self.pointer(self.static(CITY_MANAGER) + 0x50)).items():
+            label = self.pointer(city + 0x10)
+            cities[city_id] = self.string(self.pointer(label + 0x10)) if label else city_id
+        factions = {}
+        for faction_id, (_, faction) in self.dictionary(self.pointer(player + 0x20)).items():
+            leader = active.get(faction_id, (0, 0))[1]
+            name = self.string(self.pointer(faction + 0x18))
+            factions[faction_id] = name or (self.string(self.pointer(leader + 0x38)) if leader else faction_id)
         registered = set(self.list(self.pointer(root))) if not all_officers else None
         rows = []
         for identifier, (_, officer) in active.items():
@@ -243,10 +262,53 @@ class GameMemory:
             profile = self.pointer(officer + PROFILE)
             if name and profile and self.pointer(profile + 0x10) == officer:
                 fields = self.fields(officer, profile)
-                rows.append(LiveOfficer(identifier, name, self.read_fields(fields)))
+                faction_id = self.string(self.pointer(profile + 0x18))
+                state = self.integer(profile + 0x30)
+                captive = self.read(officer + 0x1F8, 1) == b"\x01"
+                status = OFFICER_STATES.get(state)
+                if status is None:
+                    if captive:
+                        status = "俘虏"
+                    elif faction_id == identifier:
+                        status = "君主"
+                    else:
+                        status = "仕官" if faction_id else "在野"
+                location = self.officer_location(officer, profile, cities, identifier == player_id,
+                                                 identifier in companions, captive)
+                gender = {0: "男", 1: "女"}.get(self.integer(officer + 0x4C), "—")
+                rows.append(LiveOfficer(identifier, name, self.read_fields(fields), location,
+                                        status, factions.get(faction_id, faction_id), gender))
         if not rows:
             raise ValueError("没有找到可编辑的武将记录。")
         return rows
+
+    def officer_location(self, officer, profile, cities, is_player, companion, captive):
+        if self.integer(profile + 0x30) in (0, 3):
+            return ""
+        if companion:
+            return "同行"
+        task = self.pointer(officer + 0x290)
+        task_type = self.integer(task + 0x10) if task else 0
+        if captive:
+            city_id = self.string(self.pointer(task + 0x20)) if task else ""
+            return f"{cities[city_id]} · 关押" if city_id in cities else "关押中"
+        if task_type == 105:
+            return "大地图 · 出征"
+        if task_type == 115:
+            return "大地图 · 跑商"
+        if task_type in WORLD_TRAVEL_TASKS:
+            return "大地图 · 移动"
+        if is_player:
+            position = self.pointer(officer + 0x200)
+            if position and self.integer(position + 0x10) <= 1:
+                city_id = self.string(self.pointer(position + 0x18))
+                if city_id in cities:
+                    return cities[city_id]
+            elif position:
+                return "大地图"
+        city_offset = task + 0x20 if task_type in (101, 108, 111) else profile + 0x40
+        city_id = self.string(self.pointer(city_offset))
+        return cities.get(city_id, city_id)
 
     def locate(self, identifier):
         root = self.static(OFFICER_MANAGER)
