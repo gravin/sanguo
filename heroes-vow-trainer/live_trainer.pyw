@@ -204,7 +204,7 @@ class LiveTrainer:
         ttk.Button(bar, text="补满选中部队", command=lambda: self.run(self.fill_private_troop)).pack(side="right")
         listing = ttk.Frame(frame)
         listing.pack(fill="both", expand=True)
-        columns = ("驻地", "部队编号", "兵种", "军政负责人", "当前兵力", "满编兵力")
+        columns = ("驻地", "部队编号", "兵种", "军政负责人", "兵力", "经验", "士气")
         self.troops = self.scrolling_table(listing, columns)
         for column in columns:
             self.troops.heading(column, text=column)
@@ -217,7 +217,9 @@ class LiveTrainer:
         self.troops.delete(*self.troops.get_children())
         for identifier, troop in self.private_troops.items():
             self.troops.insert("", "end", iid=identifier, values=(
-                troop.city, troop.identifier, troop.kind, troop.officer or "—", troop.strength, troop.capacity,
+                troop.city, troop.identifier, troop.kind, troop.officer or "—",
+                f"{troop.strength}/{troop.capacity}", f"{troop.experience}/{troop.experience_limit}",
+                f"{troop.morale:.1f}/{troop.morale_limit}",
             ))
         if selection and selection[0] in self.private_troops:
             self.troops.selection_set(selection[0])
@@ -231,7 +233,7 @@ class LiveTrainer:
             raise ValueError("请先选中一支驻城私军部队。")
         troop = self.game.fill_private_troop(self.private_troops[selection[0]])
         self.refresh_private_troops()
-        self.status.set(f"{troop.city} · {troop.kind} #{troop.identifier}，兵力 {troop.strength} → {troop.capacity}。")
+        self.status.set(f"{troop.city} · {troop.kind} #{troop.identifier} · 兵力、经验和士气已补足。")
 
     def refresh_items(self):
         self.connected()

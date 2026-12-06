@@ -4,6 +4,7 @@ import ctypes as C
 from ctypes import wintypes as W
 import hashlib
 import json
+from math import isfinite
 from pathlib import Path
 import struct
 from dataclasses import dataclass
@@ -48,6 +49,8 @@ ARMY_SETTINGS = 0x6012A30
 ARMY_CLASS = 0x6010460
 GARRISONED_PRIVATE_TROOPS = 0x108
 TROOP_STRENGTH = 0x50
+TROOP_EXPERIENCE = 0x58
+TROOP_MORALE = 0x5C
 ELEMENTS = ("金", "木", "水", "火", "土", "无")
 
 # Profile array offset, live catalog offset, installed table.
@@ -88,6 +91,10 @@ class LivePrivateTroop:
     officer: str
     strength: int
     capacity: int
+    experience: int
+    experience_limit: int
+    morale: float
+    morale_limit: int
 
 
 def game_process():
@@ -286,8 +293,9 @@ class GameMemory:
     def private_troops(self):
         settings = self.static(ARMY_SETTINGS)
         capacity = self.integer(settings + 0x2C)
-        if not 0 < capacity <= 2_147_483_647:
-            raise ValueError("当前剧本没有可用的部队编制上限。")
+        experience_limit, morale_limit = struct.unpack("<ii", self.read(settings + 0x18, 8))
+        if min(capacity, experience_limit, morale_limit) <= 0:
+            raise ValueError("当前剧本没有可用的部队编制或训练上限。")
         army_class = self.pointer(self.base + ARMY_CLASS)
         manager = self.static(CITY_MANAGER)
         cities = self.dictionary(self.pointer(manager + 0x50))
@@ -305,29 +313,38 @@ class GameMemory:
                 kind = self.pointer(address + 0x38)
                 officer_id = self.string(self.pointer(address + 0x40))
                 officer = officers.get(officer_id, (0, 0))[1]
+                strength, experience, morale = struct.unpack("<i4xif", self.read(address + TROOP_STRENGTH, 16))
                 rows.append(LivePrivateTroop(
                     city_id, self.integer(address + 0x28), address,
                     self.string(self.pointer(city_label + 0x10)) if city_label else city_id,
                     self.string(self.pointer(kind + 0x28)) if kind else "未知兵种",
                     self.string(self.pointer(officer + 0x38)) if officer else "",
-                    self.integer(address + TROOP_STRENGTH), capacity,
+                    strength, capacity, experience, experience_limit, morale, morale_limit,
                 ))
         return rows
 
     def fill_private_troop(self, selected):
-        for troop in self.private_troops():
-            if (troop.city_id, troop.identifier, troop.address) == (
-                    selected.city_id, selected.identifier, selected.address):
-                break
-        else:
+        def find_selected():
+            return next((t for t in self.private_troops() if (t.city_id, t.identifier, t.address) == (
+                selected.city_id, selected.identifier, selected.address,
+            )), None)
+
+        troop = find_selected()
+        if troop is None:
             raise ValueError("这支私军已离开驻地或剧本已重新载入，请刷新列表。")
         if not 0 <= troop.strength <= troop.capacity:
             raise ValueError("部队兵力超出当前编制范围，请先核对游戏中的数据。")
-        if troop.strength < troop.capacity:
-            field = troop.address + TROOP_STRENGTH
-            if self.integer(field) != troop.strength:
-                raise ValueError("游戏正在更新兵力，请暂停后再试。")
-            self.write(field, struct.pack("<i", troop.capacity))
+        if troop.experience < 0 or not isfinite(troop.morale) or troop.morale < 0:
+            raise ValueError("部队训练数值异常，请先核对游戏中的数据。")
+        changes = [
+            (troop.address + offset, struct.pack(fmt, value), struct.pack(fmt, limit))
+            for offset, fmt, value, limit in (
+                (TROOP_STRENGTH, "<i", troop.strength, troop.capacity),
+                (TROOP_EXPERIENCE, "<i", troop.experience, troop.experience_limit),
+                (TROOP_MORALE, "<f", troop.morale, troop.morale_limit),
+            ) if value < limit
+        ]
+        self._commit_bytes(changes, lambda: find_selected() is not None)
         return troop
 
     def fields(self, officer, profile):
@@ -389,8 +406,15 @@ class GameMemory:
 
     def commit(self, identity, changes):
         """Compare live bytes and verify each write. Roll back completed changes on error."""
-        if self.identity(identity[0]) != identity:
+        def still_same_officer():
+            return self.identity(identity[0]) == identity
+
+        if not still_same_officer():
             raise ValueError("游戏重新载入了武将，请刷新列表。")
+        self._commit_bytes(changes, still_same_officer)
+        return identity, [(address, after, before) for address, before, after in changes]
+
+    def _commit_bytes(self, changes, still_same_record):
         for address, before, _ in changes:
             if self.read(address, len(before)) != before:
                 raise ValueError("游戏中的数据已变化，请刷新后重试。")
@@ -400,7 +424,7 @@ class GameMemory:
                 applied.append((address, before, after))
                 self.write(address, after)
         except (OSError, ValueError) as error:
-            if self.identity(identity[0]) != identity:
+            if not still_same_record():
                 raise ValueError("修改中断，游戏已换档。请核对当前数值。") from error
             for address, before, after in reversed(applied):
                 current = self.read(address, len(before))
@@ -409,7 +433,6 @@ class GameMemory:
                 elif current != before:
                     raise ValueError("游戏同时更新了数值，请核对当前状态。") from error
             raise
-        return identity, [(address, after, before) for address, before, after in changes]
 
     def set_values(self, identifier, expected, values):
         location = self.locate(identifier)
