@@ -4,6 +4,7 @@ import tkinter as tk
 from dataclasses import replace
 from tkinter import messagebox, ttk
 
+from domestic import DOMESTIC_JOBS, Domestic
 from inventory import Inventory
 from live import ATTRIBUTES, BATTLE_WEAPONS, CITY_FIELDS, ELEMENTS, LOADOUTS, SOULS, GameMemory
 
@@ -27,10 +28,10 @@ class LiveTrainer:
         self.inventory = None
         self.private_troops = {}
         self.cities = {}
+        self.domestic = None
+        self.domestic_cities = {}
         self.social_timer = None
-        self.unlimited_topics = tk.BooleanVar()
-        self.unlimited_gifts = tk.BooleanVar()
-        self.unlimited_interest = tk.BooleanVar()
+        self.unlimited_social = tk.BooleanVar(value=True)
         self.item_counts = {}
         self.item_order = ("名称", False)
         self.order = ("姓名", False)
@@ -58,22 +59,20 @@ class LiveTrainer:
         toolbar = ttk.Frame(page)
         toolbar.pack(fill="x", pady=(0, 10))
         ttk.Button(toolbar, text="连接游戏", command=lambda: self.run(self.attach)).pack(side="left")
-        ttk.Checkbutton(toolbar, text="无限话题次数", variable=self.unlimited_topics,
+        ttk.Checkbutton(toolbar, text="无限互动", variable=self.unlimited_social,
                         command=self.toggle_unlimited_social).pack(side="left", padx=(12, 0))
-        ttk.Checkbutton(toolbar, text="无限送礼次数", variable=self.unlimited_gifts,
-                        command=self.toggle_unlimited_social).pack(side="left", padx=8)
-        ttk.Checkbutton(toolbar, text="无限社交兴趣", variable=self.unlimited_interest,
-                        command=self.toggle_unlimited_social).pack(side="left")
         workspace = ttk.Notebook(page)
         workspace.pack(fill="both", expand=True)
         officer_page = ttk.Frame(workspace, padding=9)
         item_page = ttk.Frame(workspace, padding=9)
         troop_page = ttk.Frame(workspace, padding=9)
         city_page = ttk.Frame(workspace, padding=9)
+        domestic_page = ttk.Frame(workspace, padding=9)
         workspace.add(officer_page, text="武将")
         workspace.add(item_page, text="物品")
         workspace.add(troop_page, text="私军")
         workspace.add(city_page, text="城市")
+        workspace.add(domestic_page, text="内政")
         officer_bar = ttk.Frame(officer_page)
         officer_bar.pack(fill="x", pady=(0, 8))
         ttk.Button(officer_bar, text="刷新武将", command=lambda: self.run(self.refresh)).pack(side="left")
@@ -122,10 +121,12 @@ class LiveTrainer:
         self.make_items_panel(item_page)
         self.make_troop_panel(troop_page)
         self.make_city_panel(city_page)
+        self.make_domestic_panel(domestic_page)
         page_refresh = {
             str(item_page): self.refresh_items,
             str(troop_page): self.refresh_private_troops,
             str(city_page): self.refresh_cities,
+            str(domestic_page): self.refresh_domestic,
         }
 
         def refresh_current_page(_):
@@ -309,6 +310,80 @@ class LiveTrainer:
         self.refresh_cities()
         self.status.set(f"已写入「{city.name}」的 {count} 项属性。" if count else "城市属性没有变化。")
 
+    def make_domestic_panel(self, frame):
+        bar = ttk.Frame(frame)
+        bar.pack(fill="x")
+        ttk.Label(bar, text="城市").pack(side="left")
+        self.domestic_city_box = ttk.Combobox(bar, state="readonly", width=22)
+        self.domestic_city_box.pack(side="left", padx=8)
+        self.domestic_city_box.bind("<<ComboboxSelected>>", lambda _: self.run(self.show_domestic))
+        ttk.Button(bar, text="刷新内政", command=lambda: self.run(self.refresh_domestic)).pack(side="left")
+        self.auto_staff_button = ttk.Button(bar, text="自动分配", state="disabled",
+                                            command=lambda: self.run(self.auto_staff))
+        self.auto_staff_button.pack(side="right")
+        listing = ttk.Frame(frame)
+        listing.pack(fill="both", expand=True, pady=8)
+        self.domestic_table = self.scrolling_table(listing, ("内政事项", "人数", "当前武将"))
+        for name, width in (("内政事项", 145), ("人数", 65), ("当前武将", 685)):
+            self.domestic_table.heading(name, text=name)
+            self.domestic_table.column(name, width=width, anchor="center" if name == "人数" else "w")
+        ttk.Label(
+            frame, wraplength=1000,
+            text="自动分配会重新安排所选城市的分工。游戏按城内岗位需求和武将的专项能力选人，"
+                 "军政看征兵与练兵，街区管理、治安、巡访、探索和城防分别比较对应能力。建议暂停游戏后执行。",
+        ).pack(anchor="w")
+
+    def refresh_domestic(self):
+        self.connected()
+        selected = self.domestic_city_box.get()
+        self.domestic_cities = {f"{city.name} [{city.identifier}]": city for city in self.game.owned_cities()}
+        self.domestic_city_box["values"] = tuple(self.domestic_cities)
+        self.domestic_city_box.set(selected if selected in self.domestic_cities else "")
+        self.show_domestic()
+        if not self.domestic_cities:
+            self.status.set("主角名下没有可分配内政的城市。")
+
+    def show_domestic(self):
+        city = self.domestic_cities.get(self.domestic_city_box.get())
+        self.domestic_table.delete(*self.domestic_table.get_children())
+        self.auto_staff_button.configure(state="disabled")
+        if city is None:
+            return
+        jobs = {job: [] for job in (*DOMESTIC_JOBS, 0)}
+        for name, job, state in self.domestic.assignments(city):
+            jobs.setdefault(job, []).append(name if state == "执行中" else f"{name}（{state}）")
+        for job, names in jobs.items():
+            label = DOMESTIC_JOBS.get(job, f"岗位 {job}" if job else "未分配内政")
+            self.domestic_table.insert("", "end", values=(label, len(names), "、".join(names) or "—"))
+        if not self.domestic.pending:
+            self.auto_staff_button.configure(state="normal")
+
+    def auto_staff(self):
+        self.connected()
+        city = self.domestic_cities.get(self.domestic_city_box.get())
+        if city is None:
+            raise ValueError("请先选择主角名下的城市。")
+        self.domestic.auto_staff(city)
+        self.auto_staff_button.configure(state="disabled")
+        self.status.set(f"正在为「{city.name}」分配内政。")
+        self.root.after(100, lambda: self.run(lambda: self.read_staffing_result(city.name)))
+
+    def read_staffing_result(self, city_name):
+        try:
+            complete = self.domestic.finish_pending()
+        except (OSError, ValueError):
+            self.refresh_domestic()
+            raise
+        if complete:
+            self.refresh_domestic()
+            self.status.set(f"「{city_name}」已执行自动分配，表格已更新为游戏中的实际分工。")
+        else:
+            self.root.after(200, lambda: self.run(lambda: self.read_staffing_result(city_name)))
+
+    def finish_domestic_before_disconnect(self):
+        if self.domestic and self.domestic.pending:
+            raise ValueError("游戏还在分配内政，请等操作结束。")
+
     def make_troop_panel(self, frame):
         bar = ttk.Frame(frame)
         bar.pack(fill="x", pady=(0, 9))
@@ -413,41 +488,29 @@ class LiveTrainer:
         if self.social_timer is not None:
             self.root.after_cancel(self.social_timer)
             self.social_timer = None
-        self.unlimited_topics.set(False)
-        self.unlimited_gifts.set(False)
-        self.unlimited_interest.set(False)
 
     def toggle_unlimited_social(self):
-        if self.social_timer is not None:
-            self.root.after_cancel(self.social_timer)
-            self.social_timer = None
-        if not (self.unlimited_topics.get() or self.unlimited_gifts.get() or self.unlimited_interest.get()):
-            self.stop_unlimited_social()
+        self.stop_unlimited_social()
+        if not self.unlimited_social.get():
             self.status.set("无限互动已关闭。")
             return
-        try:
-            self.connected()
-        except (OSError, ValueError) as error:
-            self.stop_unlimited_social()
-            self.status.set(f"无法开启无限互动。{error}")
+        if self.game is None:
+            self.status.set("已勾选无限互动，连接游戏后自动生效。")
             return
-        self.status.set("已启用所勾选的无限互动。回到游戏，与武将交谈后重新展开「互动」。")
+        self.status.set("已开启无限互动：话题、送礼和社交兴趣同时生效。")
         self.tick_unlimited_social()
 
     def tick_unlimited_social(self):
         self.social_timer = None
-        topics, gifts = self.unlimited_topics.get(), self.unlimited_gifts.get()
-        interest = self.unlimited_interest.get()
-        if not (topics or gifts or interest):
+        if not self.unlimited_social.get():
             return
         try:
             target = self.game.conversation_officer()
             if target:
-                self.game.refill_social_actions(target, topics, gifts, social_interest=interest)
+                self.game.refill_social_actions(target, True, True, social_interest=True)
         except (OSError, ValueError) as error:
             if not self.game.is_running():
-                self.stop_unlimited_social()
-                self.status.set("游戏连接已断开，无限互动已关闭。")
+                self.status.set("游戏连接已断开，重新连接后恢复无限互动。")
                 return
             self.status.set(f"暂时无法读取对话，稍后重试。{error}")
         else:
@@ -463,18 +526,20 @@ class LiveTrainer:
             messagebox.showerror("操作未完成", str(error), parent=self.root)
 
     def close(self):
-        self.stop_unlimited_social()
-        if self.inventory:
-            try:
+        try:
+            self.finish_domestic_before_disconnect()
+            if self.inventory:
                 self.inventory.finish_pending()
-            except ValueError as error:
-                self.status.set(str(error))
-                return
+        except (OSError, ValueError) as error:
+            self.status.set(str(error))
+            return
+        self.stop_unlimited_social()
         if self.game:
             self.game.close()
         self.root.destroy()
 
     def attach(self):
+        self.finish_domestic_before_disconnect()
         if self.inventory:
             self.inventory.finish_pending()
         game = GameMemory(writable=True)
@@ -487,6 +552,11 @@ class LiveTrainer:
             self.game.close()
         self.stop_unlimited_social()
         self.game = game
+        self.domestic = Domestic(game)
+        self.domestic_cities.clear()
+        self.domestic_city_box["values"] = ()
+        self.domestic_city_box.set("")
+        self.show_domestic()
         self.inventory = None
         self.private_troops = {}
         self.troops.delete(*self.troops.get_children())
@@ -500,8 +570,12 @@ class LiveTrainer:
         self.undo_record = None
         self.identifier = None
         self.load_rows(rows)
+        if self.unlimited_social.get():
+            self.tick_unlimited_social()
         if self.city_table.winfo_ismapped():
             self.refresh_cities()
+        if self.domestic_table.winfo_ismapped():
+            self.refresh_domestic()
 
     def connected(self, needs_officer=False):
         if not self.game:
