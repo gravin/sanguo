@@ -49,6 +49,8 @@ RELATIONSHIP_CHANCE_FORMULAS = (
     "1000208", "1000308", "1003419", "1003519",  # 恋爱表白、情爱表白及七夕分支
     "1012405", "1003319",                      # 求婚及七夕分支
 )
+WINE_RELATION_FORMULA = "1009005"
+WINE_RELATION_BONUS = 80
 SOCIAL_INTEREST = 0x2B8
 GIFTS_THIS_QUARTER = 0x1D0
 CITY_MANAGER = 0x6030080
@@ -292,7 +294,7 @@ class GameMemory:
         array, size = struct.unpack("<Qi", self.read(address + 0x10, 12))
         return self.array(array, item_format, size)
 
-    def dictionary(self, address):
+    def dictionary(self, address, *, keys=None, limit=20000):
         """Read Dictionary<string, object> entries with reference-type values."""
         if not address:
             return {}
@@ -300,14 +302,18 @@ class GameMemory:
         if not entries:
             return {}
         capacity = self.pointer(entries + 0x18)
-        if not 0 <= count <= capacity <= 20000:
+        if not 0 <= count <= capacity <= limit:
             raise ValueError("当前游戏的字典结构无效。")
         raw = self.read(entries + 0x20, count * 24) if count else b""
-        return {
-            self.string(key): (key, value)
-            for _, chain, key, value in struct.iter_unpack("<IiQQ", raw)
-            if chain >= -1 and key and value
-        }
+        result = {}
+        for _, chain, key, value in struct.iter_unpack("<IiQQ", raw):
+            if chain >= -1 and key and value:
+                identifier = self.string(key)
+                if keys is None or identifier in keys:
+                    result[identifier] = (key, value)
+                    if keys is not None and len(result) == len(keys):
+                        break
+        return result
 
     def roster(self, all_officers=False):
         root = self.static(OFFICER_MANAGER)
@@ -649,23 +655,30 @@ class GameMemory:
 
     def relationship_chance_changes(self, enabled):
         """Prepare changes to the confession and proposal rolls, including Qixi."""
+        identifiers = (*RELATIONSHIP_CHANCE_FORMULAS, WINE_RELATION_FORMULA)
         originals = {row["id"]: row["formula"] for row in self._installed_rows("Formula")
-                     if row.get("id") in RELATIONSHIP_CHANCE_FORMULAS}
+                     if row.get("id") in identifiers}
         slot = self.static(FORMULA_MANAGER) + FORMULA_TABLE
         table = self.pointer(slot)
         formulas = self.dictionary(table)
         changes = []
-        for identifier in RELATIONSHIP_CHANCE_FORMULAS:
+        for identifier in identifiers:
             if identifier not in formulas or identifier not in originals:
                 raise ValueError("游戏中尚未加载表白和求婚判定公式。")
             formula = formulas[identifier][1]
             original = originals[identifier]
             # Keep the managed string's length and use a value above the roll's range.
-            guaranteed = "101".ljust(len(original))
+            replacement = "101"
             current = self.string(formula)
-            if current not in (original, guaranteed):
-                raise ValueError("游戏中的表白或求婚判定公式与当前版本不符。")
-            desired = guaranteed if enabled else original
+            if identifier == WINE_RELATION_FORMULA:
+                # ItemValue is nonnegative. Truncation preserves the original floor.
+                if original != "var4/10.0*Math.floor(ItemValue/60)":
+                    raise ValueError("游戏中的饮酒关系公式与当前版本不符。")
+                replacement = f"var4*.1*~~(ItemValue/60)+{WINE_RELATION_BONUS}"
+            replacement = replacement.ljust(len(original))
+            if len(replacement) != len(original) or current not in (original, replacement):
+                raise ValueError("游戏中的社交判定公式与当前版本不符。")
+            desired = replacement if enabled else original
             if current != desired:
                 changes.append((formula + 0x14, current.encode("utf-16-le"), desired.encode("utf-16-le")))
         return slot, table, changes

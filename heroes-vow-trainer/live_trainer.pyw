@@ -8,6 +8,7 @@ from domestic import DOMESTIC_JOBS, Domestic
 from inventory import Inventory
 from live import ATTRIBUTES, BATTLE_WEAPONS, CITY_FIELDS, ELEMENTS, LOADOUTS, SOULS, GameMemory
 from social import SocialRules
+from vitals import PlayerVitals
 
 
 OFFICER_TEXT_COLUMNS = {
@@ -23,6 +24,7 @@ class LiveTrainer:
         self.root = root
         self.game = None
         self.social_rules = None
+        self.vitals = None
         self.rows = {}
         self.identifier = None
         self.original = {}
@@ -33,6 +35,7 @@ class LiveTrainer:
         self.domestic = None
         self.domestic_cities = {}
         self.social_timer = None
+        self.vitals_timer = None
         self.unlimited_social = tk.BooleanVar(value=True)
         self.guaranteed_confession = tk.BooleanVar(value=False)
         self.item_counts = {}
@@ -552,8 +555,29 @@ class LiveTrainer:
         except (OSError, ValueError):
             self.guaranteed_confession.set(not enabled)
             raise
-        self.status.set("表白和求婚必定成功。邀酒跳过旧记录限制，迷情酒不会被识破或留下拒喝记录。"
-                        if enabled else "已恢复表白、求婚和迷情酒的原有判定。")
+        self.stop_vitals()
+        self.status.set("已开启表白和求婚必成、饮酒加成、主角恢复。"
+                        if enabled else "已恢复原有社交判定，停止主角自动恢复。")
+        if enabled:
+            self.tick_vitals()
+
+    def stop_vitals(self):
+        if self.vitals_timer is not None:
+            self.root.after_cancel(self.vitals_timer)
+            self.vitals_timer = None
+
+    def tick_vitals(self):
+        self.vitals_timer = None
+        if not self.guaranteed_confession.get() or not self.game.is_running():
+            return
+        try:
+            self.vitals.maintain()
+        except (OSError, ValueError) as error:
+            self.status.set(f"暂时无法恢复主角，稍后重试。{error}")
+        else:
+            if self.status.get().startswith("暂时无法恢复主角，稍后重试。"):
+                self.status.set("已恢复主角自动恢复功能。")
+        self.vitals_timer = self.root.after(400, self.tick_vitals)
 
     def toggle_unlimited_social(self):
         self.stop_unlimited_social()
@@ -597,6 +621,7 @@ class LiveTrainer:
             if self.inventory:
                 self.inventory.finish_pending()
             if self.game and self.game.is_running():
+                self.vitals.remote.finish_pending()
                 self.social_rules.remote.finish_pending()
                 if self.guaranteed_confession.get():
                     self.social_rules.set_enabled(False)
@@ -604,6 +629,7 @@ class LiveTrainer:
             self.status.set(str(error))
             return
         self.stop_unlimited_social()
+        self.stop_vitals()
         if self.game:
             self.game.close()
         self.root.destroy()
@@ -614,6 +640,7 @@ class LiveTrainer:
             self.inventory.finish_pending()
         if self.social_rules:
             self.social_rules.remote.finish_pending()
+            self.vitals.remote.finish_pending()
         game = GameMemory(writable=True)
         social_rules = SocialRules(game)
         try:
@@ -625,8 +652,10 @@ class LiveTrainer:
         if self.game:
             self.game.close()
         self.stop_unlimited_social()
+        self.stop_vitals()
         self.game = game
         self.social_rules = social_rules
+        self.vitals = PlayerVitals(game)
         self.domestic = Domestic(game)
         self.domestic_cities.clear()
         self.domestic_city_box["values"] = ()
@@ -647,6 +676,8 @@ class LiveTrainer:
         self.load_rows(rows)
         if self.unlimited_social.get():
             self.tick_unlimited_social()
+        if self.guaranteed_confession.get():
+            self.tick_vitals()
         if self.city_table.winfo_ismapped():
             self.refresh_cities()
         if self.domestic_table.winfo_ismapped():
