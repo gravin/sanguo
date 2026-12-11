@@ -42,6 +42,7 @@ OFFICER_CLASS = 0x5FA8370
 STATIC_FIELDS = 0xB8
 ACTIVE_ROSTER = 0x08
 PROFILE = 0x120
+PROFESSION_LEVELS = 0x70
 INTERACTION_UI = 0x6008440
 FORMULA_MANAGER = 0x5FCFB28
 FORMULA_TABLE = 0x18
@@ -718,7 +719,7 @@ class GameMemory:
         root, officer, profile = location or self.locate(identifier)
         pointers = (
             self.pointer(officer + 0x50), self.pointer(officer + 0x290),
-            *(self.pointer(profile + offset) for offset in (0x48, 0x50, 0x58)),
+            *(self.pointer(profile + offset) for offset in (0x48, 0x50, 0x58, PROFESSION_LEVELS, 0x108)),
             *(self.pointer(profile + offset) for offset, _, _ in LOADOUTS.values()),
         )
         return identifier, root, officer, profile, pointers
@@ -762,7 +763,7 @@ class GameMemory:
         for name, value in values.items():
             if value == expected[name]:
                 continue
-            low, high = field_bounds(name)
+            low, high = officer_field_bounds(name)
             if not low <= value <= high:
                 raise ValueError(f"{name}请输入 {low} 到 {high} 之间的整数。")
             changes.append((fields[name], struct.pack("<i", expected[name]), struct.pack("<i", value)))

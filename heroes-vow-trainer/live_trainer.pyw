@@ -5,8 +5,9 @@ from dataclasses import replace
 from tkinter import messagebox, ttk
 
 from domestic import DOMESTIC_JOBS, Domestic
-from inventory import Inventory
+from inventory import ITEM_CATEGORIES, Inventory
 from live import ATTRIBUTES, BATTLE_WEAPONS, CITY_FIELDS, ELEMENTS, LOADOUTS, SOULS, GameMemory
+from protagonist_panel import ProtagonistPanel
 from social import SocialRules
 from vitals import PlayerVitals
 
@@ -76,7 +77,9 @@ class LiveTrainer:
         troop_page = ttk.Frame(workspace, padding=9)
         city_page = ttk.Frame(workspace, padding=9)
         domestic_page = ttk.Frame(workspace, padding=9)
+        self.protagonist_page = ttk.Frame(workspace, padding=9)
         workspace.add(officer_page, text="武将")
+        workspace.add(self.protagonist_page, text="主角")
         workspace.add(item_page, text="物品")
         workspace.add(troop_page, text="私军")
         workspace.add(city_page, text="城市")
@@ -130,7 +133,9 @@ class LiveTrainer:
         self.make_troop_panel(troop_page)
         self.make_city_panel(city_page)
         self.make_domestic_panel(domestic_page)
+        self.protagonist = ProtagonistPanel(self.protagonist_page, self.run, self.status)
         page_refresh = {
+            str(self.protagonist_page): lambda: self.protagonist.connect(self.game),
             str(item_page): self.refresh_items,
             str(troop_page): self.refresh_private_troops,
             str(city_page): self.refresh_cities,
@@ -227,18 +232,18 @@ class LiveTrainer:
         ttk.Label(bar, text="搜索名称或编号").pack(side="left")
         ttk.Entry(bar, textvariable=self.item_query, width=24).pack(side="left", padx=6)
         kinds = ttk.Combobox(bar, textvariable=self.item_kind, state="readonly", width=12,
-                             values=("全部", "送礼", "装备", "书籍", "消耗品", "话题"))
+                             values=ITEM_CATEGORIES)
         kinds.pack(side="left", padx=6)
         ttk.Button(bar, text="刷新背包", command=lambda: self.run(self.refresh_items)).pack(side="left")
         ttk.Label(bar, textvariable=self.item_owner).pack(side="right")
         listing = ttk.Frame(frame)
         listing.pack(fill="both", expand=True)
-        self.item_columns = ("名称", "编号", "类别", "品阶", "基准价", "持有")
+        self.item_columns = ("名称", "类别", "品阶", "价值", "持有")
         self.item_list = self.scrolling_table(listing, self.item_columns)
-        for column, width in zip(self.item_columns, (280, 160, 125, 80, 110, 95)):
+        for column, width in zip(self.item_columns, (280, 125, 80, 110, 95)):
             self.item_list.heading(column, text=column, command=lambda col=column: self.sort_items(col))
             self.item_list.column(column, width=width, minwidth=65,
-                                  anchor="w" if column in self.item_columns[:3] else "e")
+                                  anchor="w" if column in self.item_columns[:2] else "e")
         self.item_list.bind("<<TreeviewSelect>>", self.select_item)
         self.item_query.trace_add("write", self.render_items)
         self.item_kind.trace_add("write", self.render_items)
@@ -491,7 +496,7 @@ class LiveTrainer:
 
     def sort_items(self, column):
         old, reverse = self.item_order
-        self.item_order = column, not reverse if old == column else column in ("品阶", "基准价", "持有")
+        self.item_order = column, not reverse if old == column else column in ("品阶", "价值", "持有")
         self.render_items()
 
     def render_items(self, *_):
@@ -505,15 +510,15 @@ class LiveTrainer:
         column, reverse = self.item_order
         index = self.item_columns.index(column)
         rows = [
-            (i.name, i.identifier, i.kind, i.level, i.price, self.item_counts.get(i.identifier, 0))
+            (i.identifier, (i.name, i.kind, i.level, i.value, self.item_counts.get(i.identifier, 0)))
             for i in self.inventory.items.values()
             if (kind == "全部" or i.kind == kind) and query in f"{i.name} {i.identifier}".casefold()
         ]
         for name in self.item_columns:
             arrow = (" ▼" if reverse else " ▲") if name == column else ""
             self.item_list.heading(name, text=name + arrow)
-        for row in sorted(rows, key=lambda values: values[index], reverse=reverse):
-            self.item_list.insert("", "end", iid=row[1], values=row)
+        for key, values in sorted(rows, key=lambda row: row[1][index], reverse=reverse):
+            self.item_list.insert("", "end", iid=key, values=values)
         if selected and self.item_list.exists(selected[0]):
             self.item_list.selection_set(selected[0])
 
@@ -620,6 +625,7 @@ class LiveTrainer:
             self.finish_domestic_before_disconnect()
             if self.inventory:
                 self.inventory.finish_pending()
+            self.protagonist.finish_pending()
             if self.game and self.game.is_running():
                 self.vitals.remote.finish_pending()
                 self.social_rules.remote.finish_pending()
@@ -638,6 +644,7 @@ class LiveTrainer:
         self.finish_domestic_before_disconnect()
         if self.inventory:
             self.inventory.finish_pending()
+        self.protagonist.finish_pending()
         if self.social_rules:
             self.social_rules.remote.finish_pending()
             self.vitals.remote.finish_pending()
@@ -678,6 +685,8 @@ class LiveTrainer:
             self.tick_unlimited_social()
         if self.guaranteed_confession.get():
             self.tick_vitals()
+        if self.protagonist_page.winfo_ismapped():
+            self.protagonist.connect(game)
         if self.city_table.winfo_ismapped():
             self.refresh_cities()
         if self.domestic_table.winfo_ismapped():
