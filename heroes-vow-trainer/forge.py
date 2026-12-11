@@ -5,7 +5,7 @@ from ctypes import wintypes as W
 import struct
 
 from inventory import ITEM_LIMIT
-from live import PLAYER_STATE
+from live import LOADOUTS, OFFICER_MANAGER, PLAYER_STATE
 from remote import allocate, flush, protect, release
 
 
@@ -13,6 +13,11 @@ MAX_CRAFT_POWER = 600  # 300 base attribute × level 6 ÷ 3
 FORGE_CLASS = 0x5FE4AC0
 POWER_CLAMP = 0x110BF97
 ORIGINAL_CLAMP = bytes.fromhex("83 BB 10 01 00 00 0A")
+SOUL_ROLL = 0x10F6A21
+ORIGINAL_ROLL = bytes.fromhex("41 81 FF 96 00 00 00")
+AFTER_SOUL_ROLL = 0x10F7898
+WRITE_BARRIER = 0x2A2120
+EQUIPMENT_SOUL_TYPES = {"0": "1", "1": "2", "4": "3"}
 PAGE = 0x1000
 
 
@@ -86,16 +91,49 @@ def _power_routine(code_address, player_slot, forge_class, resume):
     return bytes(code)
 
 
-class ForgePower:
+def _soul_routine(code_address, player_slot, forge_class, resume, skip_roll, write_barrier):
+    data = code_address + PAGE
+    # r14 holds the new piece of equipment. The selector holds the live
+    # catalog string and the base recipe object that the player selected.
+    code = bytearray.fromhex("50 41 52 41 53 49 BB") + struct.pack("<Q", data)
+    code += bytes.fromhex("4D 8B 13 4D 85 D2")  # mov r10,[r11]; test r10,r10
+    skips = []
+
+    def skip(opcode):
+        code.append(opcode)
+        skips.append(len(code))
+        code.append(0)
+
+    skip(0x74)
+    code += bytes.fromhex("48 A1") + struct.pack("<Q", player_slot)
+    code += bytes.fromhex("48 85 C0")
+    skip(0x74)
+    code += bytes.fromhex("49 BB") + struct.pack("<Q", forge_class)
+    code += bytes.fromhex("4D 8B 1B 4D 8B 9B B8 00 00 00 49 39 03")  # compare builder
+    skip(0x75)
+    code += bytes.fromhex("48 A1") + struct.pack("<Q", data + 8)
+    code += bytes.fromhex("49 39 43 10")  # compare recipe object
+    skip(0x75)
+    code += bytes.fromhex("51 52 41 50 48 83 EC 20")  # preserve volatile registers used by the write barrier
+    code += bytes.fromhex("4D 89 56 78 49 8D 4E 78 4C 89 D2 48 B8") + struct.pack("<Q", write_barrier)
+    code += bytes.fromhex("FF D0 48 83 C4 20 41 58 5A 59 41 5B 41 5A 58")
+    code += _jump(code_address + len(code), skip_roll)
+    for offset in skips:
+        code[offset] = len(code) - offset - 1
+    code += bytes.fromhex("41 5B 41 5A 58") + ORIGINAL_ROLL
+    code += _jump(code_address + len(code), resume)
+    return bytes(code)
+
+
+class _ForgePatch:
     def __init__(self, game):
         self.game = game
         self.page = None
-        self.enabled = False
 
-    def _install(self):
+    def _install(self, build_routine):
         game = self.game
-        site = game.base + POWER_CLAMP
-        if game.read(site, len(ORIGINAL_CLAMP)) != ORIGINAL_CLAMP:
+        site = game.base + self.site_rva
+        if game.read(site, len(self.original)) != self.original:
             raise ValueError("游戏的制造计算已被其他修改器改动。")
         player_slot = game.static(PLAYER_STATE) + 0x30
         # A relative jump needs an executable allocation within ±2 GiB.
@@ -105,10 +143,10 @@ class ForgePower:
             if page:
                 break
         else:
-            raise ValueError("无法为打造力开关分配游戏内存。")
+            raise ValueError("无法为制造选项分配游戏内存。")
         installed = False
         try:
-            code = _power_routine(page, player_slot, game.base + FORGE_CLASS, site + len(ORIGINAL_CLAMP))
+            code = build_routine(page, player_slot, game.base + FORGE_CLASS, site + len(self.original))
             game.write(page, code)
             previous = W.DWORD()
             if not protect(game.handle, page, PAGE, 0x20, C.byref(previous)):
@@ -117,16 +155,16 @@ class ForgePower:
                 raise C.WinError(C.get_last_error())
             self.page = page
             self.patch = _jump(site, page) + b"\x90\x90"
-            self._replace(ORIGINAL_CLAMP, self.patch)
+            self._replace(self.original, self.patch)
             installed = True
         finally:
-            if not installed and game.read(site, len(ORIGINAL_CLAMP)) == ORIGINAL_CLAMP:
+            if not installed and game.read(site, len(self.original)) == self.original:
                 release(game.handle, page, 0, 0x8000)
                 self.page = None
 
     def _replace(self, before, after):
         game = self.game
-        site = game.base + POWER_CLAMP
+        site = game.base + self.site_rva
         if game.read(site, len(before)) != before:
             raise ValueError("游戏的制造计算已变化，请重新连接。")
         previous = W.DWORD()
@@ -140,13 +178,27 @@ class ForgePower:
             if not protect(game.handle, site, len(before), previous.value, C.byref(W.DWORD())):
                 raise C.WinError(C.get_last_error())
 
+    def _uninstall(self):
+        self._replace(self.patch, self.original)
+        # Keep the page until game exit in case a thread is returning from it.
+        self.page = None
+
+
+class ForgePower(_ForgePatch):
+    site_rva = POWER_CLAMP
+    original = ORIGINAL_CLAMP
+
+    def __init__(self, game):
+        super().__init__(game)
+        self.enabled = False
+
     def set_enabled(self, enabled):
         if enabled == self.enabled:
             return
         game = self.game
         if enabled:
             if self.page is None:
-                self._install()
+                self._install(_power_routine)
             game.write(self.page + PAGE, b"\x01")
         else:
             game.write(self.page + PAGE, b"\x00")
@@ -168,6 +220,62 @@ class ForgePower:
     def close(self):
         if self.page is not None and self.game.is_running():
             self.set_enabled(False)
-            self._replace(self.patch, ORIGINAL_CLAMP)
-            # Keep the page until game exit in case a thread is returning from it.
-            self.page = None
+            self._uninstall()
+
+
+class ForgeSoul(_ForgePatch):
+    site_rva = SOUL_ROLL
+    original = ORIGINAL_ROLL
+
+    def __init__(self, game):
+        super().__init__(game)
+        catalog = game.dictionary(game.pointer(game.static(OFFICER_MANAGER) + LOADOUTS["武魂"][1]))
+        self.souls = [
+            (row["name"], row["id"], row["useType"], game.integer(catalog[row["id"]][1] + 0x60))
+            for row in game._installed_rows("HeroBattleSoul")
+            if row.get("useType") in EQUIPMENT_SOUL_TYPES.values() and row["id"] in catalog
+        ]
+
+    def options(self, equipment):
+        soul_type = EQUIPMENT_SOUL_TYPES.get(str(self.game.integer(equipment + 0x40)))
+        subtype = self.game.integer(equipment + 0x58)
+        return {name: identifier for name, identifier, category, required_subtype in self.souls
+                if category == soul_type and required_subtype in (0, subtype)}
+
+    def equipment(self, identifier):
+        game = self.game
+        catalog = game.pointer(game.static(OFFICER_MANAGER) + 0x40)
+        entry = game.dictionary(catalog, keys={identifier}).get(identifier)
+        if not entry:
+            raise ValueError("当前剧本没有载入所选装备。")
+        return entry[1]
+
+    def _build(self, page, player_slot, forge_class, resume):
+        return _soul_routine(page, player_slot, forge_class, resume,
+                             self.game.base + AFTER_SOUL_ROLL, self.game.base + WRITE_BARRIER)
+
+    def select(self, equipment, identifier):
+        if identifier not in self.options(equipment).values():
+            raise ValueError("所选装备无法附带这个武魂。")
+        game = self.game
+        catalog = game.pointer(game.static(OFFICER_MANAGER) + LOADOUTS["武魂"][1])
+        entry = game.dictionary(catalog, keys={identifier}).get(identifier)
+        if not entry:
+            raise ValueError("当前剧本没有载入所选武魂。")
+        key = game.pointer(entry[1] + 0x10)
+        if game.string(key) != identifier:
+            raise ValueError("所选武魂的游戏数据已变化。")
+        if self.page is None:
+            self._install(self._build)
+        self.clear()
+        game.write(self.page + PAGE + 8, struct.pack("<Q", equipment))
+        game.write(self.page + PAGE, struct.pack("<Q", key))
+
+    def clear(self):
+        if self.page is not None and self.game.is_running():
+            self.game.write(self.page + PAGE, bytes(8))
+
+    def close(self):
+        if self.page is not None and self.game.is_running():
+            self.clear()
+            self._uninstall()

@@ -3,7 +3,10 @@
 import tkinter as tk
 from tkinter import ttk
 
-from forge import MAX_CRAFT_POWER, ForgePower, add_materials, recipes
+from forge import MAX_CRAFT_POWER, ForgePower, ForgeSoul, add_materials, recipes
+
+
+RANDOM_SOUL = "按游戏随机"
 
 
 class ForgePanel:
@@ -13,6 +16,9 @@ class ForgePanel:
         self.on_power_changed = on_power_changed
         self.inventory = None
         self.power = None
+        self.affix = None
+        self.soul_recipe = None
+        self.soul_options = {}
         self.recipes = {}
         self.counts = {}
         self.options = {}
@@ -36,9 +42,18 @@ class ForgePanel:
         self.copies = tk.StringVar(value="1")
         ttk.Spinbox(selection, from_=1, to=999, textvariable=self.copies, width=7).pack(side="left", padx=6)
         ttk.Button(selection, text="添加材料", command=lambda: run(self.add)).pack(side="left", padx=(0, 6))
-        self.equipment.bind("<<ComboboxSelected>>", self.render_materials)
+        self.equipment.bind("<<ComboboxSelected>>", lambda _: run(self.refresh_recipe))
         self.copies.trace_add("write", self.render_materials)
         self.query.trace_add("write", self.filter_equipment)
+
+        soul_bar = ttk.Frame(frame)
+        soul_bar.pack(fill="x", pady=(0, 10))
+        ttk.Label(soul_bar, text="成品武魂").pack(side="left")
+        self.soul_choice = ttk.Combobox(soul_bar, state="disabled", width=18, values=(RANDOM_SOUL,))
+        self.soul_choice.set(RANDOM_SOUL)
+        self.soul_choice.pack(side="left", padx=(6, 12))
+        self.soul_choice.bind("<<ComboboxSelected>>", lambda _: run(self.select_soul))
+        ttk.Label(soul_bar, text="仅对主角成功打造上方所选装备时生效。").pack(side="left")
 
         table_frame = ttk.Frame(frame)
         table_frame.pack(fill="both", expand=True)
@@ -56,6 +71,7 @@ class ForgePanel:
     def connect(self, inventory):
         if self.inventory is not inventory:
             if self.power is None:
+                self.affix = ForgeSoul(inventory.game)
                 self.power = ForgePower(inventory.game)
             self.recipes = recipes(inventory)
             self.inventory = inventory
@@ -63,10 +79,13 @@ class ForgePanel:
         self.filter_equipment()
 
     def disconnect(self):
+        if self.affix:
+            self.affix.close()
         if self.power:
             self.power.close()
         self.maximum.set(False)
         self.inventory = self.power = None
+        self.affix = None
         self.recipes = {}
         self.counts = {}
         self.filter_equipment()
@@ -91,7 +110,34 @@ class ForgePanel:
         }
         self.equipment["values"] = labels = sorted(self.options)
         self.equipment.set(selected if selected in self.options else next(iter(labels), ""))
+        self.run(self.refresh_recipe)
+
+    def refresh_recipe(self):
+        recipe = self.options.get(self.equipment.get())
+        if recipe != self.soul_recipe:
+            if self.affix:
+                self.affix.clear()
+            self.soul_options = self.affix.options(self.affix.equipment(recipe)) if recipe else {}
+            self.soul_recipe = recipe
+            self.soul_choice.configure(values=(RANDOM_SOUL, *self.soul_options),
+                                       state="readonly" if self.soul_options else "disabled")
+            self.soul_choice.set(RANDOM_SOUL)
         self.render_materials()
+
+    def select_soul(self):
+        label = self.soul_choice.get()
+        if not self.affix or not self.affix.game.is_running() or self.soul_recipe is None:
+            raise ValueError("请先连接游戏并选择要打造的装备。")
+        try:
+            if label == RANDOM_SOUL:
+                self.affix.clear()
+            else:
+                self.affix.select(self.affix.equipment(self.soul_recipe), self.soul_options[label])
+        except (OSError, ValueError):
+            self.affix.clear()
+            self.soul_choice.set(RANDOM_SOUL)
+            raise
+        self.status.set(f"「{self.equipment.get()}」的成品武魂已设为「{label}」。")
 
     def render_materials(self, *_):
         self.materials.delete(*self.materials.get_children())
