@@ -65,11 +65,13 @@ class Protagonist:
             if len(data["equipment"]) != len(EQUIPMENT_SLOTS):
                 raise ValueError("装备栏数量无效。")
             for item, (slot, types) in zip(data["equipment"], EQUIPMENT_SLOTS.items()):
-                if item and self.gear.get(item) not in types:
+                if item not in (None, "") and self.gear.get(item) not in types:
                     raise ValueError(f"装备 {item} 无法放入{slot}。")
             for field in SOUL_FIELDS:
                 low, high = field_bounds(field)
                 value = data["souls"][field]
+                if field == "武魂点" and value is None:
+                    continue
                 if type(value) is not int or not low <= value <= high:
                     raise ValueError(f"{field}请输入 {low} 到 {high} 之间的整数。")
             crafting = data.get("crafting", {})
@@ -109,7 +111,7 @@ class Protagonist:
             keys = game.dictionary(game.pointer(root + catalog), keys={key for key in desired if key}) if any(desired) else {}
             replacement = []
             for before, key in zip(slots, desired):
-                if game.string(before) == key:
+                if key is None or game.string(before) == key:
                     replacement.append(before)
                     continue
                 if key:
@@ -121,15 +123,23 @@ class Protagonist:
                         empty = self._empty_string(root, profile, sections)
                     after = empty
                 replacement.append(after)
-            if tuple(replacement) != slots:
+            if None in desired:
+                changes.extend(
+                    (address + 0x20 + index * 8, struct.pack("<Q", before), struct.pack("<Q", after))
+                    for index, (before, after) in enumerate(zip(slots, replacement)) if before != after
+                )
+            elif tuple(replacement) != slots:
                 layout = f"<{len(slots)}Q"
                 changes.append((address + 0x20, struct.pack(layout, *slots), struct.pack(layout, *replacement)))
 
         fields = game.fields(officer, profile)
         for field in SOUL_FIELDS:
+            value = data["souls"][field]
+            if value is None:
+                continue
             address = fields[field]
             before = game.read(address, 4)
-            after = struct.pack("<i", data["souls"][field])
+            after = struct.pack("<i", value)
             if before != after:
                 changes.append((address, before, after))
         changes.extend(self._crafting_changes(profile, data.get("crafting", {})))

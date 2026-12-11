@@ -1,4 +1,4 @@
-"""Keep the current protagonist's energy and combat HP at their live limits."""
+"""Restore the current protagonist's energy, mood and combat vitals."""
 
 import struct
 
@@ -9,6 +9,8 @@ from remote import DOMAIN_GET, THREAD_ATTACH, THREAD_DETACH, RemoteRoutine
 PLAYER_POINTER = 0x30
 CURRENT_ENERGY = 0x1A0
 MAX_ENERGY = 0x3272210
+CURRENT_MOOD = 0x19C
+MAX_MOOD = 1000
 DRUNK = 0x194
 POISON = 0x198
 ILLNESSES = 0x100  # Headache, fever, depression and wounds in the officer profile
@@ -73,7 +75,7 @@ class PlayerVitals:
         if before != after:
             changes.append((address, before, after))
 
-    def maintain(self):
+    def maintain(self, *, social=True, forge=False):
         game = self.game
         player_slot = game.static(PLAYER_STATE) + PLAYER_POINTER
         officer = game.pointer(player_slot)
@@ -84,9 +86,11 @@ class PlayerVitals:
             return
         changes = []
 
-        self._list_changes(changes, game.pointer(profile + ILLNESSES), lambda entry: game.integer(entry + 0x10) not in range(4))
-        self._number_change(changes, officer + DRUNK, 0)
-        self._number_change(changes, officer + POISON, 0)
+        if social:
+            self._list_changes(changes, game.pointer(profile + ILLNESSES),
+                               lambda entry: game.integer(entry + 0x10) not in range(4))
+            self._number_change(changes, officer + DRUNK, 0)
+            self._number_change(changes, officer + POISON, 0)
 
         def same_player():
             return game.pointer(player_slot) == officer and game.pointer(officer + PROFILE) == profile
@@ -97,9 +101,12 @@ class PlayerVitals:
             game._commit_bytes(changes, same_player)
         changes.clear()
         self._number_change(changes, officer + CURRENT_ENERGY, self._limit(MAX_ENERGY, officer))
+        if forge:
+            self._number_change(changes, officer + CURRENT_MOOD, MAX_MOOD)
         if changes and same_player():
             game._commit_bytes(changes, same_player)
-        self._maintain_combat(officer, same_player)
+        if social:
+            self._maintain_combat(officer, same_player)
 
     def _maintain_combat(self, officer, same_player):
         game = self.game

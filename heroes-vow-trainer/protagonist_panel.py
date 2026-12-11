@@ -25,7 +25,7 @@ class ProtagonistPanel:
         for label, action in (("一键套用开局套装", self.apply), ("保存配置", self.save)):
             ttk.Button(bar, text=label, command=lambda action=action: self.run(action)).pack(side="left", padx=(0, 8))
         ttk.Label(bar, text="进入新剧本并连接游戏后套用").pack(side="left")
-        ttk.Label(frame, text="背包按目标数量补足。装备和魂技按槽位套用，空槽会清空对应栏位。").pack(anchor="w", pady=(0, 8))
+        ttk.Label(frame, text="背包按目标数量补足。装备可保留当前栏位。武魂点留空时保留当前值。").pack(anchor="w", pady=(0, 8))
 
         tabs = ttk.Notebook(frame)
         tabs.pack(fill="both", expand=True)
@@ -99,6 +99,7 @@ class ProtagonistPanel:
             self.loadouts[kind] = [self.choice(skills, row, index) for index in range(1, 6)]
 
         self.empty_label = "（空槽）"
+        self.keep_label = "（保留当前）"
         self.run(self.load)
 
     @staticmethod
@@ -157,14 +158,16 @@ class ProtagonistPanel:
             return
         for field, box in self.souls.items():
             box.delete(0, tk.END)
-            box.insert(0, self.data["souls"][field])
+            value = self.data["souls"][field]
+            if value is not None:
+                box.insert(0, value)
         for key, box in self.crafting.items():
             level = self.data.get("crafting", {}).get(key)
             box.set("" if level is None else level)
         for index, (box, types) in enumerate(zip(self.equipment, EQUIPMENT_SLOTS.values())):
             options = {key: self.backend.inventory.items[key].name for key, kind in self.backend.gear.items()
                        if kind in types} if self.backend else {}
-            self.fill_choices(box, options, self.data["equipment"][index])
+            self.fill_choices(box, options, self.data["equipment"][index], keep=True)
         for kind, boxes in self.loadouts.items():
             for index, box in enumerate(boxes):
                 options = {key: ability.name for key, ability in self.backend.abilities[kind].items()
@@ -173,12 +176,13 @@ class ProtagonistPanel:
         self.render_items()
         self.filter_items()
 
-    def fill_choices(self, box, names, selected):
+    def fill_choices(self, box, names, selected, *, keep=False):
         if selected:
             names.setdefault(selected, selected)
         labels = {key: f"{name} [{key}]" for key, name in names.items()}
-        box["values"] = (self.empty_label, *sorted(labels.values()))
-        box.set(labels.get(selected, self.empty_label))
+        controls = (self.keep_label, self.empty_label) if keep else (self.empty_label,)
+        box["values"] = (*controls, *sorted(labels.values()))
+        box.set(self.keep_label if keep and selected is None else labels.get(selected, self.empty_label))
 
     def render_items(self):
         rows = []
@@ -297,12 +301,17 @@ class ProtagonistPanel:
     def collect(self):
         def key(box):
             label = box.get()
+            if label == self.keep_label:
+                return None
             return "" if label == self.empty_label else label.rsplit("[", 1)[-1].rstrip("]")
 
         try:
-            souls = {name: int(box.get()) for name, box in self.souls.items()}
+            souls = {}
+            for name, box in self.souls.items():
+                value = box.get().strip()
+                souls[name] = None if name == "武魂点" and not value else int(value)
         except ValueError:
-            raise ValueError("三魂点数和重数请输入整数。") from None
+            raise ValueError("三魂点数和重数请输入整数。武魂点也可以留空。") from None
         try:
             crafting = {key: int(value) if (value := box.get().strip()) else None
                         for key, box in self.crafting.items()}

@@ -201,6 +201,14 @@ def game_process():
     return games[0]
 
 
+def officer_field_bounds(field):
+    if field in ATTRIBUTES:
+        return 0, 300
+    if field.endswith("资质"):
+        return 0, 30
+    return field_bounds(field)
+
+
 class GameMemory:
     def __init__(self, writable=False):
         if C.sizeof(C.c_void_p) != 8:

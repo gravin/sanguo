@@ -5,8 +5,9 @@ from dataclasses import replace
 from tkinter import messagebox, ttk
 
 from domestic import DOMESTIC_JOBS, Domestic
+from forge_panel import ForgePanel
 from inventory import ITEM_CATEGORIES, Inventory
-from live import ATTRIBUTES, BATTLE_WEAPONS, CITY_FIELDS, ELEMENTS, LOADOUTS, SOULS, GameMemory
+from live import ATTRIBUTES, BATTLE_WEAPONS, CITY_FIELDS, ELEMENTS, LOADOUTS, SOULS, GameMemory, officer_field_bounds
 from protagonist_panel import ProtagonistPanel
 from social import SocialRules
 from vitals import PlayerVitals
@@ -74,6 +75,7 @@ class LiveTrainer:
         workspace.pack(fill="both", expand=True)
         officer_page = ttk.Frame(workspace, padding=9)
         item_page = ttk.Frame(workspace, padding=9)
+        self.forge_page = ttk.Frame(workspace, padding=9)
         troop_page = ttk.Frame(workspace, padding=9)
         city_page = ttk.Frame(workspace, padding=9)
         domestic_page = ttk.Frame(workspace, padding=9)
@@ -81,6 +83,7 @@ class LiveTrainer:
         workspace.add(officer_page, text="武将")
         workspace.add(self.protagonist_page, text="主角")
         workspace.add(item_page, text="物品")
+        workspace.add(self.forge_page, text="打造")
         workspace.add(troop_page, text="私军")
         workspace.add(city_page, text="城市")
         workspace.add(domestic_page, text="内政")
@@ -107,7 +110,8 @@ class LiveTrainer:
 
         panels = ttk.Panedwindow(officer_page, orient="horizontal")
         panels.pack(fill="both", expand=True)
-        left = ttk.Frame(panels)
+        left = ttk.Frame(panels, width=640)
+        left.grid_propagate(False)
         right = ttk.Frame(panels, padding=(10, 0, 0, 0), width=375)
         panels.add(left, weight=4)
         panels.add(right, weight=2)
@@ -134,9 +138,11 @@ class LiveTrainer:
         self.make_city_panel(city_page)
         self.make_domestic_panel(domestic_page)
         self.protagonist = ProtagonistPanel(self.protagonist_page, self.run, self.status)
+        self.forge = ForgePanel(self.forge_page, self.run, self.status, self.restart_vitals)
         page_refresh = {
             str(self.protagonist_page): lambda: self.protagonist.connect(self.game),
             str(item_page): self.refresh_items,
+            str(self.forge_page): self.refresh_forge,
             str(troop_page): self.refresh_private_troops,
             str(city_page): self.refresh_cities,
             str(domestic_page): self.refresh_domestic,
@@ -164,21 +170,27 @@ class LiveTrainer:
         return table
 
     def make_number_panel(self, form):
+        def limit_label(field):
+            return f"最多 {officer_field_bounds(field)[1]:,}"
+
+        def heading(row, labels):
+            for column, (label, field) in enumerate(labels):
+                text = f"{label}（{limit_label(field)}）" if field else label
+                ttk.Label(form, text=text).grid(row=row, column=column, padx=5, sticky="sw")
+
         def entry(field, row, column):
             value = tk.StringVar()
             box = ttk.Entry(form, textvariable=value, width=12, state="disabled")
-            box.grid(row=row, column=column, padx=5, pady=4, sticky="ew")
+            box.grid(row=row, column=column, padx=5, pady=1, sticky="ew")
             self.inputs[field] = value, box
 
-        for index, text in enumerate(("属性", "基础值", "资质")):
-            ttk.Label(form, text=text).grid(row=0, column=index, padx=5, sticky="w")
+        heading(0, (("属性", None), ("基础值", ATTRIBUTES[0]), ("资质", f"{ATTRIBUTES[0]}资质")))
         for row, label in enumerate(ATTRIBUTES, 1):
             ttk.Label(form, text=label).grid(row=row, column=0, sticky="w")
             entry(label, row, 1)
             entry(f"{label}资质", row, 2)
-        ttk.Separator(form).grid(row=7, columnspan=3, sticky="ew", pady=7)
-        for index, text in enumerate(("三魂", "魂点", "重数")):
-            ttk.Label(form, text=text).grid(row=8, column=index, padx=5, sticky="w")
+        ttk.Separator(form).grid(row=7, columnspan=3, sticky="ew", pady=4)
+        heading(8, (("三魂", None), ("魂点", f"{SOULS[0]}点"), ("重数", f"{SOULS[0]}重数")))
         for row, label in enumerate(SOULS, 9):
             ttk.Label(form, text=label).grid(row=row, column=0, sticky="w")
             entry(f"{label}点", row, 1)
@@ -186,8 +198,9 @@ class LiveTrainer:
         for row, label in enumerate(("金钱", "忠诚"), 12):
             ttk.Label(form, text=label).grid(row=row, column=0, sticky="w")
             entry(label, row, 1)
+            ttk.Label(form, text=limit_label(label)).grid(row=row, column=2, padx=5, sticky="w")
         ttk.Button(form, text="写入当前游戏", command=lambda: self.run(self.write_values)).grid(
-            row=14, columnspan=3, sticky="ew", pady=(12, 0)
+            row=14, columnspan=3, sticky="ew", pady=(8, 0)
         )
 
     def make_gear_panel(self, frame):
@@ -482,12 +495,19 @@ class LiveTrainer:
         self.refresh_private_troops()
         self.status.set(f"{troop.city} · {troop.kind} #{troop.identifier} · 兵力、经验和士气已补足。")
 
-    def refresh_items(self):
+    def prepare_inventory(self):
         self.connected()
         if self.inventory:
             self.inventory.finish_pending()
         if self.inventory is None or self.inventory.player() != self.inventory.owner:
             self.inventory = Inventory(self.game)
+
+    def refresh_forge(self):
+        self.prepare_inventory()
+        self.forge.connect(self.inventory)
+
+    def refresh_items(self):
+        self.prepare_inventory()
         identifier, address = self.inventory.owner
         name = self.game.string(self.game.pointer(address + 0x38))
         self.item_counts = self.inventory.quantities()
@@ -560,11 +580,13 @@ class LiveTrainer:
         except (OSError, ValueError):
             self.guaranteed_confession.set(not enabled)
             raise
-        self.stop_vitals()
         self.status.set("已开启表白和求婚必成、饮酒加成、主角恢复。"
-                        if enabled else "已恢复原有社交判定，停止主角自动恢复。")
-        if enabled:
-            self.tick_vitals()
+                        if enabled else "已关闭表白开关的加成，恢复原有社交判定。")
+        self.restart_vitals()
+
+    def restart_vitals(self):
+        self.stop_vitals()
+        self.tick_vitals()
 
     def stop_vitals(self):
         if self.vitals_timer is not None:
@@ -573,10 +595,12 @@ class LiveTrainer:
 
     def tick_vitals(self):
         self.vitals_timer = None
-        if not self.guaranteed_confession.get() or not self.game.is_running():
+        social = self.guaranteed_confession.get()
+        forge = bool(self.forge.power and self.forge.power.enabled)
+        if not (social or forge) or self.game is None or not self.game.is_running():
             return
         try:
-            self.vitals.maintain()
+            self.vitals.maintain(social=social, forge=forge)
         except (OSError, ValueError) as error:
             self.status.set(f"暂时无法恢复主角，稍后重试。{error}")
         else:
@@ -631,6 +655,7 @@ class LiveTrainer:
                 self.social_rules.remote.finish_pending()
                 if self.guaranteed_confession.get():
                     self.social_rules.set_enabled(False)
+            self.forge.disconnect()
         except (OSError, ValueError) as error:
             self.status.set(str(error))
             return
@@ -653,6 +678,7 @@ class LiveTrainer:
         try:
             rows = game.roster(self.all_officers.get())
             social_rules.set_enabled(self.guaranteed_confession.get())
+            self.forge.disconnect()
         except (OSError, ValueError):
             game.close()
             raise
@@ -687,6 +713,8 @@ class LiveTrainer:
             self.tick_vitals()
         if self.protagonist_page.winfo_ismapped():
             self.protagonist.connect(game)
+        if self.forge_page.winfo_ismapped():
+            self.refresh_forge()
         if self.city_table.winfo_ismapped():
             self.refresh_cities()
         if self.domestic_table.winfo_ismapped():
