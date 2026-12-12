@@ -1,9 +1,11 @@
-"""Reversible changes to the running game's confession, proposal and wine rules."""
+"""Reversible changes to the running game's confession, proposal, oath and wine rules."""
 
+import ctypes as C
+from ctypes import wintypes as W
 import struct
 
 from live import OFFICER_MANAGER, WINE_RELATION_BONUS
-from remote import DOMAIN_GET, THREAD_ATTACH, THREAD_DETACH, RemoteRoutine
+from remote import DOMAIN_GET, THREAD_ATTACH, THREAD_DETACH, RemoteRoutine, protect
 
 
 CONVERSATIONS = 0x128
@@ -11,6 +13,20 @@ CONVERSATION_LINES = 0x48
 LINE_CONDITIONS = 0x58
 LINE_EVENTS = 0x68
 GAME_EVENTS = 0x140
+INTERACTION_OPTIONS = 0x130
+OPTION_CONDITIONS = 0x68
+OPTION_REQUIREMENTS = 0x70
+OPTION_INTEREST = 0xB8
+OPTION_EVENTS = 0xC0
+OATH_OPTIONS = {"1013605": "1915905", "1000919": "1866319"}
+# RelationUp option 59 is unused and points to the dispatcher's default case.
+# Redirect it to the ordinary oath code after the prisoner and relation-level checks.
+# The native check for an existing oath and the reciprocal writes still run.
+OATH_DISPATCH = 0x33C5B60 + 59 * 4
+OATH_DEFAULT = struct.pack("<I", 0x33B26F4)
+OATH_COMPLETE = struct.pack("<I", 0x33B2235)
+OATH_PROPOSAL_EVENT = struct.pack("<ii", 4, 0)
+OATH_COMPLETE_EVENT = struct.pack("<ii", 200, 59)
 LIST_ITEMS = 0x10
 LIST_SIZE = 0x18
 ARRAY_START = 0x20
@@ -54,6 +70,8 @@ class SocialRules:
         game = self.game
         formula_slot, formulas, changes = game.relationship_chance_changes(enabled)
         manager = game.static(OFFICER_MANAGER)
+        option_slot = manager + INTERACTION_OPTIONS
+        option_table = game.pointer(option_slot)
         conversation_slot = manager + CONVERSATIONS
         conversation_table = game.pointer(conversation_slot)
         conversations = game.dictionary(conversation_table)
@@ -81,7 +99,7 @@ class SocialRules:
 
         def same_tables():
             return (game.pointer(formula_slot) == formulas and game.pointer(conversation_slot) == conversation_table
-                    and game.pointer(event_slot) == event_table)
+                    and game.pointer(event_slot) == event_table and game.pointer(option_slot) == option_table)
 
         for group, index, expected, enabled_count in WINE_EVENTS:
             events = game.pointer(line(group, index) + LINE_EVENTS)
@@ -121,9 +139,81 @@ class SocialRules:
             changes.append((detection + LIST_SIZE, struct.pack("<i", restricted_count),
                             struct.pack("<i", original_count)))
 
+        oath_changes, dispatch = self._oath_changes(option_table, event_table, enabled)
+        changes.extend(oath_changes)
+        if dispatch:
+            changes.insert(0 if enabled else len(changes), dispatch)
         if not same_tables():
             raise ValueError("游戏重新载入了对话，请重新连接。")
-        game._commit_bytes(changes, same_tables)
+        if dispatch:
+            previous = W.DWORD()
+            address = dispatch[0]
+            if not protect(game.handle, address, 4, 0x40, C.byref(previous)):
+                raise C.WinError(C.get_last_error())
+            try:
+                game._commit_bytes(changes, same_tables)
+            finally:
+                if not protect(game.handle, address, 4, previous.value, C.byref(W.DWORD())):
+                    raise C.WinError(C.get_last_error())
+        else:
+            game._commit_bytes(changes, same_tables)
+
+    def _oath_changes(self, option_table, event_table, enabled):
+        game = self.game
+        options = game.dictionary(option_table, keys=OATH_OPTIONS.keys())
+        events = game.dictionary(event_table, keys=set(OATH_OPTIONS.values()), limit=200000)
+        defaults = {row["optionID"]: row for row in game._installed_rows("InteractOption")
+                    if row.get("optionID") in OATH_OPTIONS}
+        changes = []
+
+        def replace(address, original, modified):
+            current = game.read(address, len(original))
+            if current not in (original, modified):
+                raise ValueError("当前版本的结义规则结构不符。")
+            desired = modified if enabled else original
+            if current != desired:
+                changes.append((address, current, desired))
+
+        if options.keys() != OATH_OPTIONS.keys() or events.keys() != set(OATH_OPTIONS.values()):
+            raise ValueError("游戏尚未载入结义选项。")
+        for option_id, event_id in OATH_OPTIONS.items():
+            option = options[option_id][1]
+            if tuple(map(game.string, game.list(game.pointer(option + OPTION_EVENTS)))) != (event_id,):
+                raise ValueError("当前版本的结义选项事件不符。")
+            event = events[event_id][1]
+            replace(event + 0x30, OATH_PROPOSAL_EVENT, OATH_COMPLETE_EVENT)
+            replace(option + OPTION_INTEREST, struct.pack("<i", 3), bytes(4))
+
+            conditions = game.pointer(option + OPTION_CONDITIONS)
+            array = game.pointer(conditions + LIST_ITEMS)
+            original = defaults[option_id]["condition"].split(";")
+            # Keep the officer, not-already-sworn and first/renewed-oath tests.
+            if (len(original) != 12 or not original[0].startswith("3/NPC类型/=/文武官/")
+                    or original[5] != "4/义兄弟/0/0/0//1" or "NPC被主角断义次数" not in original[10]):
+                raise ValueError("当前版本的结义前置条件不符。")
+            modified = original.copy()
+            modified[1], modified[5] = modified[5], modified[1]
+            modified[2], modified[10] = modified[10], modified[2]
+            pointers = game.array(array, "Q", len(original))
+            stored = list(map(game.string, pointers))
+            if stored not in (original, modified):
+                raise ValueError("当前版本的结义前置条件不符。")
+            addresses = dict(zip(stored, pointers))
+            for index in (1, 2, 5, 10):
+                replace(array + ARRAY_START + index * 8, struct.pack("<Q", addresses[original[index]]),
+                        struct.pack("<Q", addresses[modified[index]]))
+            replace(conditions + LIST_SIZE, struct.pack("<i", len(original)), struct.pack("<i", 3))
+
+            requirements = game.pointer(option + OPTION_REQUIREMENTS)
+            requirement_array = game.pointer(requirements + LIST_ITEMS)
+            expected = defaults[option_id]["condition2"].split(";")
+            if list(map(game.string, game.array(requirement_array, "Q", len(expected)))) != expected:
+                raise ValueError("当前版本的结义可用条件不符。")
+            replace(requirements + LIST_SIZE, struct.pack("<i", len(expected)), bytes(4))
+
+        replace(game.base + OATH_DISPATCH, OATH_DEFAULT, OATH_COMPLETE)
+        dispatch = changes.pop() if changes and changes[-1][0] == game.base + OATH_DISPATCH else None
+        return changes, dispatch
 
     def _add_condition(self, conditions, value):
         game = self.game
