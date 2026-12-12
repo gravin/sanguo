@@ -4,7 +4,7 @@ import tkinter as tk
 from dataclasses import replace
 from tkinter import messagebox, ttk
 
-from domestic import DOMESTIC_JOBS, Domestic
+from domestic_panel import DomesticPanel
 from forge_panel import ForgePanel
 from inventory import ITEM_CATEGORIES, Inventory
 from live import ATTRIBUTES, BATTLE_WEAPONS, CITY_FIELDS, ELEMENTS, LOADOUTS, SOULS, GameMemory, officer_field_bounds
@@ -34,8 +34,6 @@ class LiveTrainer:
         self.inventory = None
         self.private_troops = {}
         self.cities = {}
-        self.domestic = None
-        self.domestic_cities = {}
         self.social_timer = None
         self.vitals_timer = None
         self.unlimited_social = tk.BooleanVar(value=True)
@@ -136,7 +134,7 @@ class LiveTrainer:
         self.make_items_panel(item_page)
         self.make_troop_panel(troop_page)
         self.make_city_panel(city_page)
-        self.make_domestic_panel(domestic_page)
+        self.domestic = DomesticPanel(domestic_page, self)
         self.protagonist = ProtagonistPanel(self.protagonist_page, self.run, self.status)
         self.forge = ForgePanel(self.forge_page, self.run, self.status, self.restart_vitals)
         page_refresh = {
@@ -145,7 +143,7 @@ class LiveTrainer:
             str(self.forge_page): self.refresh_forge,
             str(troop_page): self.refresh_private_troops,
             str(city_page): self.refresh_cities,
-            str(domestic_page): self.refresh_domestic,
+            str(domestic_page): self.domestic.refresh,
         }
 
         def refresh_current_page(_):
@@ -373,90 +371,6 @@ class LiveTrainer:
         self.refresh_cities()
         self.status.set(f"已写入「{city.name}」的 {count} 项属性。" if count else "城市属性没有变化。")
 
-    def make_domestic_panel(self, frame):
-        bar = ttk.Frame(frame)
-        bar.pack(fill="x")
-        ttk.Label(bar, text="城市").pack(side="left")
-        self.domestic_city_box = ttk.Combobox(bar, state="readonly", width=22)
-        self.domestic_city_box.pack(side="left", padx=8)
-        self.domestic_city_box.bind("<<ComboboxSelected>>", lambda _: self.run(self.show_domestic))
-        ttk.Button(bar, text="刷新内政", command=lambda: self.run(self.refresh_domestic)).pack(side="left")
-        self.auto_staff_button = ttk.Button(bar, text="自动分配", state="disabled",
-                                            command=lambda: self.run(self.auto_staff))
-        self.auto_staff_button.pack(side="right")
-        listing = ttk.Frame(frame)
-        listing.pack(fill="both", expand=True, pady=8)
-        self.domestic_table = self.scrolling_table(listing, ("内政事项", "人数", "当前武将"))
-        for name, width in (("内政事项", 145), ("人数", 65), ("当前武将", 685)):
-            self.domestic_table.heading(name, text=name)
-            self.domestic_table.column(name, width=width, anchor="center" if name == "人数" else "w")
-        ttk.Label(
-            frame, wraplength=1000,
-            text="先按游戏规则分配内政，再按未满正式部队的数量补派军政负责人。优先用空闲武将，再从多人岗位调配，"
-                 "比较统率、魅力、征兵和练兵。逐队开启征兵与训练，已满的部队无需补派。建议暂停游戏后执行。",
-        ).pack(anchor="w")
-
-    def refresh_domestic(self):
-        self.connected()
-        selected = self.domestic_city_box.get()
-        self.domestic_cities = {f"{city.name} [{city.identifier}]": city for city in self.game.owned_cities()}
-        self.domestic_city_box["values"] = tuple(self.domestic_cities)
-        self.domestic_city_box.set(selected if selected in self.domestic_cities else "")
-        self.show_domestic()
-        if not self.domestic_cities:
-            self.status.set("主角名下没有可分配内政的城市。")
-
-    def show_domestic(self):
-        city = self.domestic_cities.get(self.domestic_city_box.get())
-        self.domestic_table.delete(*self.domestic_table.get_children())
-        self.auto_staff_button.configure(state="disabled")
-        if city is None:
-            return
-        jobs = {job: [] for job in (*DOMESTIC_JOBS, 0)}
-        for name, job, state in self.domestic.assignments(city):
-            jobs.setdefault(job, []).append(name if state == "执行中" else f"{name}（{state}）")
-        for job, names in jobs.items():
-            label = DOMESTIC_JOBS.get(job, f"岗位 {job}" if job else "未分配内政")
-            self.domestic_table.insert("", "end", values=(label, len(names), "、".join(names) or "—"))
-        for troop in self.game.city_troops(city):
-            recruit = "开" if troop.recruiting else "关"
-            train = "开" if troop.training else "关"
-            self.domestic_table.insert("", "end", values=(
-                f"{troop.kind} #{troop.identifier}", int(bool(troop.officer)),
-                f"{troop.officer or '未派负责人'}　征兵 {recruit}　训练 {train}",
-            ))
-        if not self.domestic.pending:
-            self.auto_staff_button.configure(state="normal")
-
-    def auto_staff(self):
-        self.connected()
-        city = self.domestic_cities.get(self.domestic_city_box.get())
-        if city is None:
-            raise ValueError("请先选择主角名下的城市。")
-        self.domestic.auto_staff(city)
-        self.auto_staff_button.configure(state="disabled")
-        self.status.set(f"正在为「{city.name}」分配内政。")
-        self.root.after(100, lambda: self.run(lambda: self.read_staffing_result(city)))
-
-    def read_staffing_result(self, city):
-        try:
-            complete = self.domestic.finish_pending()
-        except (OSError, ValueError):
-            self.refresh_domestic()
-            raise
-        if complete:
-            troops = self.game.city_troops(city)
-            needs_work = [troop for troop in troops if troop.needs_training]
-            assigned = sum(bool(troop.officer and troop.recruiting and troop.training) for troop in needs_work)
-            self.refresh_domestic()
-            self.status.set(f"「{city.name}」已更新实际分工，{assigned}/{len(needs_work)} 支待补正式部队已安排征兵和训练。")
-        else:
-            self.root.after(200, lambda: self.run(lambda: self.read_staffing_result(city)))
-
-    def finish_domestic_before_disconnect(self):
-        if self.domestic and self.domestic.pending:
-            raise ValueError("游戏还在分配内政，请等操作结束。")
-
     def make_troop_panel(self, frame):
         bar = ttk.Frame(frame)
         bar.pack(fill="x", pady=(0, 9))
@@ -646,7 +560,7 @@ class LiveTrainer:
 
     def close(self):
         try:
-            self.finish_domestic_before_disconnect()
+            self.domestic.disconnect()
             if self.inventory:
                 self.inventory.finish_pending()
             self.protagonist.finish_pending()
@@ -666,7 +580,7 @@ class LiveTrainer:
         self.root.destroy()
 
     def attach(self):
-        self.finish_domestic_before_disconnect()
+        self.domestic.disconnect()
         if self.inventory:
             self.inventory.finish_pending()
         self.protagonist.finish_pending()
@@ -677,7 +591,6 @@ class LiveTrainer:
         social_rules = SocialRules(game)
         try:
             rows = game.roster(self.all_officers.get())
-            social_rules.set_enabled(self.guaranteed_confession.get())
             self.forge.disconnect()
         except (OSError, ValueError):
             game.close()
@@ -689,11 +602,7 @@ class LiveTrainer:
         self.game = game
         self.social_rules = social_rules
         self.vitals = PlayerVitals(game)
-        self.domestic = Domestic(game)
-        self.domestic_cities.clear()
-        self.domestic_city_box["values"] = ()
-        self.domestic_city_box.set("")
-        self.show_domestic()
+        self.domestic.connect(game)
         self.inventory = None
         self.private_troops = {}
         self.troops.delete(*self.troops.get_children())
@@ -707,18 +616,36 @@ class LiveTrainer:
         self.undo_record = None
         self.identifier = None
         self.load_rows(rows)
-        if self.unlimited_social.get():
-            self.tick_unlimited_social()
-        if self.guaranteed_confession.get():
-            self.tick_vitals()
+        self.enable_connection_defaults()
         if self.protagonist_page.winfo_ismapped():
             self.protagonist.connect(game)
         if self.forge_page.winfo_ismapped():
             self.refresh_forge()
         if self.city_table.winfo_ismapped():
             self.refresh_cities()
-        if self.domestic_table.winfo_ismapped():
-            self.refresh_domestic()
+        if self.domestic.frame.winfo_ismapped():
+            self.domestic.refresh()
+
+    def enable_connection_defaults(self):
+        self.unlimited_social.set(True)
+        self.tick_unlimited_social()
+        self.forge.connect_power(self.game)
+        failures = []
+        for name, flag, apply in (
+            ("表白／求婚／结义必定成功", self.guaranteed_confession, self.toggle_guaranteed_confession),
+            ("制造能力满值", self.forge.maximum, self.forge.toggle_power),
+        ):
+            flag.set(True)
+            try:
+                apply()
+            except (OSError, ValueError) as error:
+                failures.append(f"{name}未开启。{error}")
+        self.domestic.enabled.set(True)
+        self.domestic.toggle()
+        if failures:
+            self.status.set("已连接游戏。 " + " ".join(failures))
+        else:
+            self.status.set("已连接游戏。无限互动、表白／求婚／结义必定成功、制造能力满值和自动内政管理已开启。")
 
     def connected(self, needs_officer=False):
         if not self.game:

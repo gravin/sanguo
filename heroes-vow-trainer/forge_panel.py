@@ -68,11 +68,15 @@ class ForgePanel:
         self.materials.configure(yscrollcommand=scroll.set)
         self.materials.pack(fill="both", expand=True)
 
+    def connect_power(self, game):
+        if self.power is None:
+            self.power = ForgePower(game)
+
     def connect(self, inventory):
         if self.inventory is not inventory:
-            if self.power is None:
+            self.connect_power(inventory.game)
+            if self.affix is None:
                 self.affix = ForgeSoul(inventory.game)
-                self.power = ForgePower(inventory.game)
             self.recipes = recipes(inventory)
             self.inventory = inventory
         self.counts = inventory.quantities()
