@@ -22,30 +22,37 @@ class Border:
         return ("前线", "二线", "大后方")[self.level]
 
 
-def classify(roads, owners, names, lord):
-    """Count friendly road hops to another faction. Empty neighbours need a watch."""
+def classify(roads, owners, names, lord, *, subjects=(), threatened=()):
+    """Measure distance to a frontier through owned and subordinate cities."""
+    subjects = set(subjects) - {"", lord}
     own = {k for k in roads if owners[k] == lord}
-    direct = {k: sorted(names[n] for n in roads[k] if owners[n] and n not in own) for k in own}
-    dist = {k: 0 for k in own if direct[k]}
+    subject_cities = {k for k in roads if owners[k] in subjects}
+    friendly = own | subject_cities
+    direct = {k: sorted(names[n] for n in roads[k] if owners[n] and n not in friendly) for k in friendly}
+    dist = {k: 0 for k in friendly if direct[k] or k in threatened}
     todo = deque(dist)
     while todo:
         here = todo.popleft()
-        for n in roads[here] & own:
+        for n in roads[here] & friendly:
             if n not in dist:
                 dist[n] = dist[here]+1
                 todo.append(n)
     result = {}
     for k in own:
         vacant = sorted(names[n] for n in roads[k] if not owners[n])
-        if direct[k]:
-            result[k] = Border(0, "接壤其他势力的" + "、".join(direct[k]))
+        subjects_nearby = sorted(names[n] for n in roads[k] & subject_cities)
+        buffer_note = "。从属屏障：" + "、".join(subjects_nearby) if subjects_nearby else ""
+        if k in threatened:
+            result[k] = Border(0, "本城有敌军来攻" + buffer_note)
+        elif direct[k]:
+            result[k] = Border(0, "接壤非从属势力的" + "、".join(direct[k]) + buffer_note)
         elif dist.get(k) == 1:
-            result[k] = Border(1, "距前线一段己方道路，保留支援人手")
+            result[k] = Border(1, "距前线一段友方道路，保留支援人手" + buffer_note)
         elif vacant:
-            result[k] = Border(1, "邻近空城" + "、".join(vacant) + "，保留警戒人手")
+            result[k] = Border(1, "邻近空城" + "、".join(vacant) + "，保留警戒人手" + buffer_note)
         else:
-            why = f"距前线 {dist[k]} 段己方道路" if k in dist else "周边均为己方城池"
-            result[k] = Border(2, why + "，优先向前线提供人手")
+            why = f"距前线 {dist[k]} 段友方道路" if k in dist else "周边均由直属或从属势力控制"
+            result[k] = Border(2, why + "，优先向前线提供人手" + buffer_note)
     return result
 
 

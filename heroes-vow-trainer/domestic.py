@@ -29,6 +29,8 @@ APPOINT_CHIEF = 0x3770D90
 EXPAND_COUNTY = 0x37662A0
 FORTIFY_COUNTY = 0x376C1C0
 PLACE_BUILDING = 0x2E780C0
+# Keep construction plans visible while investigating duplicate scene building IDs.
+AUTO_CONSTRUCTION = False
 REGISTER_ESTATE = 0xAA1180
 PERSONAL_FUNDS = 0xA80480
 INITIALIZE_FORMATION = 0x1836DF0
@@ -695,7 +697,14 @@ class Domestic:
     def _counties_enabled(self):
         return self.game.read(self.game.static(0x5FBC810) + 0x39, 1) == bytes([1])
 
-    def _borders(self, cities):
+    def subject_powers(self, ruler):
+        """Read the suzerain ID used by the game's faction information panel."""
+        state = self.game.static(PLAYER_STATE)
+        powers = self.game.dictionary(self.game.pointer(state + 0x20))
+        return {key for key, (_, address) in powers.items()
+                if key != ruler and address and self._str(address + 0x20) == ruler}
+
+    def _borders(self, cities, attacks=()):
         g = self.game
         directory = {v: k for k, (_, v) in g._city_directory().items()}
         owners, names, roads = {}, {}, {}
@@ -706,7 +715,8 @@ class Domestic:
             if not edges or any(n not in directory for n in edges):
                 raise ValueError("道路信息不完整，暂缓跨城调任。")
             roads[key] = {directory[n] for n in edges}
-        result = classify(roads, owners, names, cities[0].owner)
+        lord = cities[0].owner
+        result = classify(roads, owners, names, lord, subjects=self.subject_powers(lord), threatened=attacks)
         if result.keys() != {c.identifier for c in cities}:
             raise ValueError("城池归属有变化，暂缓调任。")
         return result
@@ -851,7 +861,7 @@ class Domestic:
     def strategy(self, cities, attacks=None):
         if attacks is None:
             attacks = self.attacks(cities)
-        borders = self._borders(cities)
+        borders = self._borders(cities, attacks)
         counties, chiefs = self._counties(cities)
         busy = self._busy(cities[0].owner)
         spouses, lord_city = self._household(cities[0].owner)
@@ -1057,6 +1067,8 @@ class Domestic:
         return bool(changes)
 
     def _build(self, review):
+        if not AUTO_CONSTRUCTION:
+            raise ValueError("自动开工已暂停，当前仅显示公共设施规划。")
         g, city, choice = self.game, review.city, review.build
         if not choice or choice.delay:
             raise ValueError("本轮建造条件未满足。")
@@ -1084,6 +1096,8 @@ class Domestic:
             raise ValueError("未确认新工程，请核对建筑队列。")
 
     def _build_estate(self, estate, addition, enabled):
+        if not AUTO_CONSTRUCTION:
+            raise ValueError("自动开工已暂停，当前仅显示私人地产规划。")
         g = self.game
         state = g.static(PLAYER_STATE)
         player = self._str(state + 0x28)
@@ -1128,6 +1142,8 @@ class Domestic:
         return f"{estate.city}开工{row['name']}，个人金钱 {addition.price:,}"
 
     def manage_estates(self, goal, enabled):
+        if not AUTO_CONSTRUCTION:
+            return "自动开工已暂停，当前仅显示私人地产规划"
         if not enabled():
             return ""
         money, estates = read_estates(self.game, self.catalog)
@@ -1298,7 +1314,7 @@ class Domestic:
             return ""
         linked = self._link(review, enabled)
         note = f"调整 {changed} 人" + ("，已更新具体分工" if linked else "")
-        if review.build and not review.build.delay and enabled():
+        if AUTO_CONSTRUCTION and review.build and not review.build.delay and enabled():
             fresh = next((c for c in self.game.owned_cities() if c.address == city.address and
                           c.profile == city.profile and c.owner == city.owner), None)
             if not fresh:

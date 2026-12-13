@@ -206,6 +206,25 @@ class Redistribution(unittest.TestCase):
                 d.transfer(Move(worker, "B", "A", "", purpose), cities, 0, lambda: True)
         d._call.assert_not_called()
 
+    def test_subordinate_cities_buffer_and_city_capture_recalculates_frontier(self):
+        roads = {"南皮": {"中山", "右北平", "平原"}, "中山": {"南皮", "蓟", "巨鹿"},
+                 "右北平": {"南皮", "蓟"}, "平原": {"南皮", "巨鹿"},
+                 "蓟": {"中山", "右北平"}, "巨鹿": {"中山", "平原"}}
+        owners = {"南皮": "刘备", "平原": "刘备", "中山": "刘虞", "蓟": "刘虞",
+                  "右北平": "公孙瓒", "巨鹿": "其他"}
+        names = {key: key for key in roads}
+        subjects = {"公孙瓒"}
+        current = classify(roads, owners, names, "刘备", subjects=subjects)
+        self.assertEqual(set(current), {"南皮", "平原"})
+        self.assertEqual(current["南皮"].level, 0)
+        self.assertEqual(current["南皮"].reason, "接壤非从属势力的中山。从属屏障：右北平")
+        owners.update({"中山": "刘备", "蓟": "刘备"})
+        after = classify(roads, owners, names, "刘备", subjects=subjects)
+        self.assertEqual({k: b.level for k, b in after.items()}, {"南皮": 1, "平原": 0, "蓟": 1, "中山": 0})
+        self.assertEqual(classify(roads, owners, names, "刘备", subjects=subjects,
+                                  threatened={"南皮"})["南皮"].level, 0)
+        self.assertEqual(classify(roads, owners, names, "刘备")["南皮"].level, 0)
+
     def test_real_roads(self):
         roads = {"A": {"B", "X"}, "B": {"A", "C"}, "C": {"B"}, "X": {"A"}}
         owners = dict(A="lord", B="lord", C="lord", X="other")

@@ -6,7 +6,7 @@ from time import monotonic, strftime
 import tkinter as tk
 from tkinter import ttk
 
-from domestic import Domestic, MIN_FORMATION_PRICE
+from domestic import AUTO_CONSTRUCTION, Domestic, MIN_FORMATION_PRICE
 from county import FOCUS
 from domestic_plan import JOBS, aptitude, formation_budget, needs, recruitment_shortages
 
@@ -317,8 +317,10 @@ class DomesticPanel:
         choice = r.build
         if choice:
             name = catalog[choice.key]["name"]
-            action = ("暂缓 · " if choice.delay else "建议 · ") + name
-            reason = (choice.delay + "。" if choice.delay else "") + choice.reason
+            status = "仅规划 · " if not AUTO_CONSTRUCTION else ("暂缓 · " if choice.delay else "建议 · ")
+            action = status + name
+            reason = ("自动开工已暂停。" if not AUTO_CONSTRUCTION else "")
+            reason += (choice.delay + "。" if choice.delay else "") + choice.reason
             self.sites.insert("", "end", values=(choice.district.label, "建造计划", action, reason),
                               tags=("wait" if choice.delay else "plan",))
         else:

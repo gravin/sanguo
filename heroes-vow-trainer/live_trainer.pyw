@@ -678,25 +678,11 @@ class LiveTrainer:
             self.estate.refresh()
 
     def enable_connection_defaults(self):
-        self.unlimited_social.set(True)
-        self.tick_unlimited_social()
         self.forge.connect_power(self.game)
-        failures = []
-        for name, flag, apply in (
-            ("表白／求婚／结义必定成功", self.guaranteed_confession, self.toggle_guaranteed_confession),
-            ("制造能力满值", self.forge.maximum, self.forge.toggle_power),
-        ):
-            flag.set(True)
-            try:
-                apply()
-            except (OSError, ValueError) as error:
-                failures.append(f"{name}未开启。{error}")
-        self.domestic.enabled.set(True)
-        self.domestic.toggle()
-        if failures:
-            self.status.set("已连接游戏。 " + " ".join(failures))
-        else:
-            self.status.set("已连接游戏。无限互动、表白／求婚／结义必定成功、制造能力满值和自动内政管理已开启。")
+        self.unlimited_social.set(False)
+        self.guaranteed_confession.set(False)
+        self.domestic.enabled.set(False)
+        self.status.set("已连接游戏 · 仅查看。自动功能可手动开启，建造暂为规划。")
 
     def connected(self, needs_officer=False):
         if not self.game:
