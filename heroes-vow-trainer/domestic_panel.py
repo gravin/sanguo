@@ -6,12 +6,61 @@ from time import monotonic, strftime
 import tkinter as tk
 from tkinter import ttk
 
-from domestic import Domestic
+from domestic import Domestic, MIN_FORMATION_PRICE
 from county import FOCUS
-from domestic_plan import JOBS, aptitude, needs
+from domestic_plan import JOBS, aptitude, formation_budget, needs, recruitment_shortages
 
 
 INTERVAL = 60
+
+
+def apply_transfers(manager, strategy, cities, notes, errors, enabled):
+    """Precheck coordinated moves and keep unrelated assignments running."""
+    groups = {key: i for i, group in enumerate(manager.fixed_groups) for key in group}
+
+    def batch(move):
+        if move.purpose == "同组归队":
+            return move.purpose, groups.get(move.worker.key, move.worker.key)
+        if move.purpose == "加权互调":
+            return move.purpose, 0
+        return None
+
+    blocked = set()
+
+    def record_error(move, error):
+        key = batch(move)
+        if key is not None:
+            blocked.add(key)
+        errors.append(str(error))
+        notes[move.source].append(str(error))
+
+    for move in strategy.moves:
+        if not enabled():
+            return False
+        key = batch(move)
+        if key is None or key in blocked:
+            continue
+        try:
+            manager.transfer(move, cities, strategy.floors[move.source], lambda: False,
+                             residence=strategy.lord_city)
+        except (ValueError, OSError) as error:
+            record_error(move, error)
+
+    for move in strategy.moves:
+        if not enabled() or manager.remote.pending:
+            return False
+        if batch(move) in blocked:
+            continue
+        try:
+            manager.transfer(move, cities, strategy.floors[move.source], enabled,
+                             residence=strategy.lord_city)
+        except (ValueError, OSError) as error:
+            record_error(move, error)
+            continue
+        route = f"{move.worker.name} {cities[move.source].name}→{cities[move.dest].name}"
+        for k in (move.source, move.dest):
+            notes[k].append(route + "（" + move.reason + "）")
+    return not manager.remote.pending
 
 
 class DomesticPanel:
@@ -39,7 +88,10 @@ class DomesticPanel:
         self.check = ttk.Checkbutton(bar, text="自动内政管理", variable=self.enabled,
                                      command=self.toggle, state="disabled")
         self.check.pack(side="left", padx=(24, 8))
-        ttk.Label(bar, text="每分钟管理全部己方城市 · 含调任、治县和建造").pack(side="left")
+        self.now_button = ttk.Button(bar, text="立即管理", state="disabled",
+                                     command=lambda: app.run(self.manage_now))
+        self.now_button.pack(side="left", padx=(0, 8))
+        ttk.Label(bar, text="每分钟管理 · 派工、治县、建造和分房").pack(side="left")
         ttk.Label(bar, textvariable=self.progress, foreground="#145980").pack(side="right")
         ttk.Label(frame, textvariable=self.summary).pack(anchor="w", pady=(8, 3))
         ttk.Label(frame, textvariable=self.last, wraplength=1010, foreground="#85500b").pack(anchor="w")
@@ -57,6 +109,7 @@ class DomesticPanel:
             view.tag_configure("skip", foreground="#6a6a6a")
             view.tag_configure("wait", foreground="#975514")
             view.tag_configure("plan", foreground="#125887")
+            view.tag_configure("shortage", foreground="#b42318")
             view.bind("<<TreeviewSelect>>", lambda _: self.describe(view))
             return view
 
@@ -70,6 +123,7 @@ class DomesticPanel:
     def connect(self, game):
         self.manager = Domestic(game)
         self.check.configure(state="normal")
+        self.now_button.configure(state="normal")
         self.cities.clear()
         self.reports.clear()
         self.history.clear()
@@ -100,10 +154,13 @@ class DomesticPanel:
             self.summary.set("主角目前没有直属城池。")
             return
         self.last.set(self.reports.get(city.address, ""))
-        reviews, strategy, counties = self.manager.strategy(tuple(self.cities.values()))
-        self.render(reviews[city.identifier], strategy, counties[city.identifier], reviews)
+        cities = tuple(self.cities.values())
+        attacks = self.manager.attacks(cities)
+        evacuation = self.manager.evacuation_orders(cities, attacks)
+        reviews, strategy, counties = self.manager.strategy(cities, attacks)
+        self.render(reviews[city.identifier], strategy, counties[city.identifier], reviews, attacks, evacuation)
 
-    def render(self, r, strategy, counties, reviews):
+    def render(self, r, strategy, counties, reviews, attacks, evacuation):
         city, plan = r.city, r.plan
         key = city.identifier
         border = strategy.borders[key]
@@ -112,20 +169,58 @@ class DomesticPanel:
         names = {w.key: w.name for w in r.workers}
         target = {p.address: names[k] for k, p in plan.items() if p.address}
         current = {}
+        strength = f"驻军缺 {missing:,} 人" if r.troops else "暂无正式驻军"
         self.summary.set(f"【{border.label}】治安 {city.values['治安']:.0f}/1000    资金 {city.values['资金']:,}（预留 {reserve:,}）"
-                         f"    军粮 {city.values['军粮']:,}（目标 {grain:,}）    驻军缺 {missing:,} 人"
+                         f"    军粮 {city.values['军粮']:,}（目标 {grain:,}）    {strength}"
                          f"    可派 {free} 人 · 跳过 {len(r.workers)-free} 人")
+        allocation = f"普通调任至少留 {strategy.floors[key]} 人"
+        if strategy.lord_city in reviews:
+            home = reviews[strategy.lord_city].city.name
+            allocation += f"。夫人和待命武将集中到{home}，君主出城时按登记驻地集合"
+        else:
+            allocation += "。君主暂无可用的己方驻地，暂缓集中人员"
         self.staff.insert("", "end", values=(city.name, border.label,
                           f"可用及在途 {strategy.counts[key]} / 目标 {strategy.goals[key]}",
-                          f"{border.reason}。调出时至少留 {strategy.floors[key]} 人"), tags=("plan",))
+                          f"{border.reason}。{allocation}"), tags=("plan",))
+        if key in attacks:
+            dest = evacuation.get(key)
+            if dest:
+                action, reason = f"撤往{dest.name}", "本城无可战守军，优先保全武将"
+            elif key in evacuation:
+                action, reason = "待处理", "本城无守军，战斗已开始或无直连的安全己方城"
+            else:
+                action, reason = "暂停普通调入", "本城有守军，保留目前防御安排"
+            self.staff.insert("", "end", values=("攻城警报", attacks[key].description, action, reason),
+                              tags=("wait",))
         outgoing = {}
         for move in strategy.moves:
             if key in (move.source, move.dest):
                 self.staff.insert("", "end", values=(move.worker.name, reviews[move.source].city.name,
                                   "拟调往" + reviews[move.dest].city.name, move.reason), tags=("plan",))
                 outgoing[move.worker.key] = move
+        recruiter, candidates, recruitment_status = self.manager.recruitment(
+            r, strategy.divided_groups | outgoing.keys())
+        if recruiter and candidates:
+            recruitment_status = f"候选优先 {candidates[0][2]}，游戏判定可行后才派人"
+        self.staff.insert("", "end", values=("登庸", recruiter.name if recruiter and candidates else "—",
+                                             "本城在野武将", recruitment_status), tags=("plan",))
+        limit = self.manager.garrison_limit(city)
+        if len(r.troops) >= limit:
+            formation, reason, tag = "编制已满", "继续给缺兵部队征兵，满员后训练。", "plan"
+        else:
+            eligible, reason = self.manager.garrison_start(r, limit=limit)
+            capacity = self.app.game._troop_limits()[0]
+            form_money, form_grain = formation_budget(r.troops, capacity)
+            form_alert, form_details = recruitment_shortages(city, form_money + MIN_FORMATION_PRICE, form_grain)
+            formation, tag = ("复核可用编制", "plan") if eligible else ("暂缓组建", "wait")
+            if form_alert:
+                formation, tag = f"{form_alert} · 暂缓组建", "shortage"
+                reason = f"增编一队的最低预算。{form_details}。{reason}"
+        self.staff.insert("", "end", values=("正式驻军", f"{len(r.troops)}/{limit} 支", formation, reason),
+                          tags=(tag,))
+        recruit_alert, recruit_details = recruitment_shortages(city, reserve, grain)
         chiefs = {p.officer.key: p for p in counties if p.officer}
-        private = self.manager.private_assignments(r, chiefs.keys() | outgoing.keys())
+        private = self.manager.private_assignments(r, chiefs.keys() | outgoing.keys() | strategy.divided_groups)
         private_workers = {}
         private_modes = {1: "征兵", 2: "训练"}
         for assignment in private:
@@ -165,8 +260,12 @@ class DomesticPanel:
             else:
                 proposed = "待补人手"
                 reason += "，人手优先保障更紧急岗位"
-            self.staff.insert("", "end", values=(label, actual, proposed, reason),
-                              tags=("wait",) if proposed == "待补人手" else ("plan",))
+            tag = "wait" if proposed == "待补人手" else "plan"
+            if t.strength < t.capacity and recruit_alert:
+                proposed = f"{recruit_alert} · {proposed}"
+                reason += "。征兵储备偏低。" + recruit_details
+                tag = "shortage"
+            self.staff.insert("", "end", values=(label, actual, proposed, reason), tags=(tag,))
         for d in r.districts:
             if d.manager:
                 current.setdefault(d.manager, d.label)
@@ -193,8 +292,13 @@ class DomesticPanel:
             else:
                 proposed = "待命" if w.job in (0, 1, 2) else "留任"
                 reason = "优先岗位已有人负责，保留机动人手" if proposed == "待命" else "保留现有辅助分工"
+            if w.key in strategy.transfer_notes:
+                reason = strategy.transfer_notes[w.key] + "。" + reason
             if w.key in strategy.contacts:
                 reason += "。亲友 " + strategy.contacts[w.key]
+            faction = self.manager.affiliations.get(w.key)
+            if faction:
+                reason += "。英雄集结归属 " + self.manager.faction_names[faction]
             self.staff.insert("", "end", values=(w.name, actual, proposed, reason),
                               tags=("skip",) if w.blocked else ())
         for p in counties:
@@ -245,63 +349,119 @@ class DomesticPanel:
         else:
             self.cancel()
 
-    def cancel(self):
-        self.enabled.set(False)
-        self.stop.set()
+    def manage_now(self):
+        if not self.manager or self.thread:
+            return
+        self.cancel_timer()
+        self.stop.clear()
+        self.tick(once=True)
+
+    def cancel_timer(self):
         if self.timer is not None:
             self.frame.after_cancel(self.timer)
             self.timer = None
+
+    def cancel(self):
+        self.enabled.set(False)
+        self.stop.set()
+        self.cancel_timer()
         if self.thread:
             self.check.configure(state="disabled")
             self.progress.set("正在停止")
         else:
             self.progress.set("未开启 · 仅预览")
 
-    def disconnect(self):
+    def disconnect(self, *, closing=False):
         self.cancel()
         if self.thread and self.thread.is_alive():
             raise ValueError("正在结束本轮内政，请稍后再试。")
         if self.manager:
-            self.manager.remote.finish_pending()
+            for remote in (self.manager.remote, self.manager.construction_remote, self.manager.housing.remote):
+                if closing:
+                    remote.close()
+                else:
+                    remote.finish_pending()
 
-    def tick(self):
+    def tick(self, *, once=False):
         self.timer = None
-        if not self.enabled.get() or self.thread:
+        if not self.manager or self.thread or (not once and not self.enabled.get()):
             return
         start = monotonic()
+        self.now_button.configure(state="disabled")
         self.progress.set("正在检查全部城市…")
         reports, history, errors = {}, {}, []
         manager = self.manager
+        estate_goal = self.app.estate.goal.get()
+        estate_notes = []
+        housing_notes = []
 
         def run():
+            enabled = lambda: not self.stop.is_set()
             try:
                 manager.remote.finish_pending()
+                cities = manager.game.owned_cities()
+                notes = {city.identifier: [] for city in cities}
+                attacks = manager.attacks(cities)
+                evacuation = manager.evacuation_orders(cities, attacks)
+                for city in cities:
+                    if city.identifier not in evacuation or not enabled():
+                        continue
+                    dest = evacuation[city.identifier]
+                    notes[city.identifier].append(attacks[city.identifier].description)
+                    if not dest:
+                        notes[city.identifier].append("无可自动执行的撤离路线，请查看警报")
+                        continue
+                    try:
+                        moved, remaining = manager.evacuate(city, dest, enabled)
+                        notes[city.identifier].append(f"正避险 · {len(moved)} 人撤往{dest.name}，暂缓派工")
+                        if remaining:
+                            notes[city.identifier].append("仍需处理 " + "、".join(remaining))
+                    except (ValueError, OSError) as error:
+                        errors.append(f"{city.name}撤离 · {error}")
+                        notes[city.identifier].append(str(error))
+                        if manager.remote.pending:
+                            break
+                try:
+                    manager.construction_remote.finish_pending()
+                except (ValueError, OSError) as error:
+                    errors.append(str(error))
+                for city in cities:
+                    if not enabled() or manager.construction_remote.pending:
+                        break
+                    if city.identifier in attacks:
+                        continue
+                    try:
+                        notice = manager.start_garrison(city, enabled)
+                        if notice:
+                            notes[city.identifier].append(notice)
+                    except (ValueError, OSError) as error:
+                        notes[city.identifier].append(str(error))
+                        errors.append(f"{city.name}充实驻军 · {error}")
+                if enabled() and not manager.construction_remote.pending:
+                    try:
+                        estate_notes.append(manager.manage_estates(estate_goal, enabled) or "本轮无符合条件的私人空地")
+                    except (ValueError, OSError) as error:
+                        estate_notes.append(str(error))
+                        errors.append("私人地产 · " + str(error))
                 cities = manager.game.owned_cities()
                 if not cities:
                     return
                 by_id = {c.identifier: c for c in cities}
-                notes = {k: [] for k in by_id}
-                enabled = lambda: not self.stop.is_set()
-                _, strategy, counties = manager.strategy(cities)
-                for move in strategy.moves:
-                    if not enabled():
-                        return
-                    try:
-                        manager.transfer(move, by_id, strategy.floors[move.source], enabled)
-                        route = f"{move.worker.name} {by_id[move.source].name}→{by_id[move.dest].name}"
-                        for k in (move.source, move.dest):
-                            notes[k].append(route + "（" + move.reason + "）")
-                    except (ValueError, OSError) as error:
-                        errors.append(str(error))
-                        notes[move.source].append(str(error))
-                        if manager.remote.pending:
-                            return
-                        break
+                notes = {k: notes.get(k, []) for k in by_id}
+                attacks = manager.attacks(cities)
+                evacuation = manager.evacuation_orders(cities, attacks)
+                _, strategy, counties = manager.strategy(cities, attacks)
+                if not apply_transfers(manager, strategy, by_id, notes, errors, enabled):
+                    return
                 for city in cities:
                     if self.stop.is_set():
                         break
                     try:
                         records = notes[city.identifier]
+                        if city.identifier in evacuation:
+                            reports[city.address] = strftime('%H:%M:%S') + "  " + "。".join(
+                                records or ["敌军来攻，无守军，暂停普通内政"])
+                            continue
                         try:
                             records.extend(manager.govern_counties(city, cities, counties[city.identifier], enabled))
                         except (ValueError, OSError) as error:
@@ -314,8 +474,11 @@ class DomesticPanel:
                                         and c.owner == city.owner), None)
                         if not current:
                             raise ValueError("城市归属变化，暂停派工。")
-                        records.extend(manager.manage_private(current, enabled))
+                        records.extend(manager.manage_private(current, enabled, strategy.divided_groups))
                         records.append(manager.manage(current, enabled, history))
+                        recruitment = manager.manage_recruitment(current, enabled, strategy.divided_groups)
+                        if recruitment:
+                            records.append(recruitment)
                         reports[city.address] = strftime('%H:%M:%S') + "  " + "。".join(records)
                     except Exception as error:
                         reports[city.address] = f"{city.name} 暂停本轮管理。{error}"
@@ -324,6 +487,15 @@ class DomesticPanel:
                             break
             except Exception as error:
                 errors.append(str(error))
+            finally:
+                if enabled() and not manager.remote.pending:
+                    try:
+                        housed = manager.housing.manage(enabled)
+                        housing_notes.append(f"居住管理 · 安排 {len(housed)} 人同城入住" if housed
+                                             else "居住管理 · 本轮无新增入住或换房")
+                    except (ValueError, OSError) as error:
+                        housing_notes.append(f"居住管理 · {error}")
+                        errors.append(housing_notes[-1])
 
         def poll():
             if self.thread.is_alive():
@@ -331,22 +503,29 @@ class DomesticPanel:
                 return
             self.thread = None
             self.check.configure(state="normal")
+            self.now_button.configure(state="normal")
             if self.stop.is_set():
                 self.progress.set("未开启 · 仅预览")
                 return
             self.history.update(history)
             self.reports = reports
+            self.app.estate.progress.set(" · ".join(estate_notes + housing_notes))
             try:
                 if self.frame.winfo_ismapped():
                     self.refresh()
+                if self.app.estate.frame.winfo_ismapped():
+                    self.app.estate.refresh()
             except Exception as error:
                 errors.append(str(error))
             if errors:
                 self.app.status.set("自动内政 · " + errors[0])
+            elif self.app.status.get().startswith("自动内政 · "):
+                self.app.status.set("自动内政管理运行中。")
             self.progress.set(strftime("%H:%M:%S") + f"  已查 {len(reports)} 城" +
                               (f" · {len(errors)} 项异常" if errors else ""))
-            delay = max(1000, round(1000*(INTERVAL-(monotonic()-start))))
-            self.timer = self.frame.after(delay, self.tick)
+            if self.enabled.get():
+                delay = max(1000, round(1000*(INTERVAL-(monotonic()-start))))
+                self.timer = self.frame.after(delay, self.tick)
 
         self.thread = Thread(target=run, name="domestic", daemon=True)
         self.thread.start()

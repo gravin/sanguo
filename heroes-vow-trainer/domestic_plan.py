@@ -115,6 +115,21 @@ def needs(city, troops):
     return max(1500, len(troops)*400 + missing//20), max(10000, capacity//2), missing
 
 
+def formation_budget(troops, capacity, added=1):
+    count = len(troops) + added
+    missing = sum(max(0, t.capacity - t.strength) for t in troops) + added*capacity
+    return max(1500, count*400 + missing//20), max(1, count*capacity//2)
+
+
+def recruitment_shortages(city, reserve, grain):
+    supplies = (("缺钱", "城内资金", "资金", reserve), ("缺粮", "城内军粮", "军粮", grain))
+    missing = [(label, caption, city.values[field], target) for label, caption, field, target in supplies
+               if city.values[field] < target]
+    return (" · ".join(label for label, _, _, _ in missing),
+            "，".join(f"{caption} {value:,}，需 {target:,}，差 {target-value:,}"
+                     for _, caption, value, target in missing))
+
+
 def posts_for(city, workers, troops, districts, build=None):
     free = {w.key for w in workers if not w.blocked}
     reserve, grain, _ = needs(city, troops)
@@ -125,22 +140,17 @@ def posts_for(city, workers, troops, districts, build=None):
             continue
         gap = t.capacity - t.strength
         if gap > 0:
-            skill, level = "征兵", 86 + 30*gap//t.capacity
-            why = f"缺 {gap} 人，补齐后转训练"
+            skill, level = "征兵", 125 + 25*gap//t.capacity
+            why = f"缺 {gap} 人，优先并行征兵，补齐后转训练"
         else:
             skill = "训练"
             level = 60 + int(20*max(1-t.experience/t.experience_limit, 1-t.morale/t.morale_limit))
             why = f"兵已满，经验 {t.experience}/{t.experience_limit}、士气 {t.morale:.0f}/{t.morale_limit}"
         posts.append(Post(2, t.address, f"{t.kind} #{t.identifier} · {skill}", skill, level, why, t.officer_id))
     if security < 1000:
-        priority = 140 if security < 500 else 108 if security < 700 else 78 if security < 850 else 45
+        priority = 160 if security < 500 else 108 if security < 700 else 78 if security < 850 else 45
         posts.append(Post(3, 0, "治安", "治安", priority,
                           f"治安 {security:.0f}/1000，" + ("低于警戒线 500，先稳住城内" if security < 500 else "逐步提高治安")))
-    # Preserve at least one recruiting post before spreading out to the economy.
-    recruits = [p for p in posts if p.skill == "征兵"]
-    if recruits:
-        first = max(recruits, key=lambda p: (p.urgency, bool(p.current)))
-        posts[posts.index(first)] = replace(first, urgency=130)
     for d in districts:
         if d.manager and d.manager not in free:
             continue
@@ -210,7 +220,7 @@ FACILITIES = {
 }
 
 
-def construction(city, troops, districts, catalog, size, viewing):
+def construction(city, troops, districts, catalog, size):
     reserve, grain, missing = needs(city, troops)
     money, food, order = (city.values[k] for k in ("资金", "军粮", "治安"))
     stock = Counter(catalog[k]["baseBuilding"] or k for d in districts for k in d.buildings)
@@ -287,8 +297,6 @@ def construction(city, troops, districts, catalog, size, viewing):
     delay = ""
     if not funded:
         delay = f"预留军费后还差 {reserve + choice.price - money} 金"
-    elif viewing:
-        delay = "游戏仍载入本城，等场景卸载后开工（仅切到大地图可能无效）"
     elif any(d.projects for d in districts):
         delay = "等本城已有工程完工"
     return replace(choice, delay=delay)

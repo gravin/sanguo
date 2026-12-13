@@ -5,6 +5,8 @@ from dataclasses import replace
 from tkinter import messagebox, ttk
 
 from domestic_panel import DomesticPanel
+from domestic_plan import needs, recruitment_shortages
+from estate import EstatePanel
 from forge_panel import ForgePanel
 from inventory import ITEM_CATEGORIES, Inventory
 from live import ATTRIBUTES, BATTLE_WEAPONS, CITY_FIELDS, ELEMENTS, LOADOUTS, SOULS, GameMemory, officer_field_bounds
@@ -24,6 +26,7 @@ ABILITY_COLUMNS = ("名称", "品阶", "魂点")
 class LiveTrainer:
     def __init__(self, root):
         self.root = root
+        self.closing = False
         self.game = None
         self.social_rules = None
         self.vitals = None
@@ -77,6 +80,7 @@ class LiveTrainer:
         troop_page = ttk.Frame(workspace, padding=9)
         city_page = ttk.Frame(workspace, padding=9)
         domestic_page = ttk.Frame(workspace, padding=9)
+        estate_page = ttk.Frame(workspace, padding=9)
         self.protagonist_page = ttk.Frame(workspace, padding=9)
         workspace.add(officer_page, text="武将")
         workspace.add(self.protagonist_page, text="主角")
@@ -85,6 +89,7 @@ class LiveTrainer:
         workspace.add(troop_page, text="私军")
         workspace.add(city_page, text="城市")
         workspace.add(domestic_page, text="内政")
+        workspace.add(estate_page, text="私人地产")
         officer_bar = ttk.Frame(officer_page)
         officer_bar.pack(fill="x", pady=(0, 8))
         ttk.Button(officer_bar, text="刷新武将", command=lambda: self.run(self.refresh)).pack(side="left")
@@ -135,6 +140,7 @@ class LiveTrainer:
         self.make_troop_panel(troop_page)
         self.make_city_panel(city_page)
         self.domestic = DomesticPanel(domestic_page, self)
+        self.estate = EstatePanel(estate_page, self)
         self.protagonist = ProtagonistPanel(self.protagonist_page, self.run, self.status)
         self.forge = ForgePanel(self.forge_page, self.run, self.status, self.restart_vitals)
         page_refresh = {
@@ -144,6 +150,7 @@ class LiveTrainer:
             str(troop_page): self.refresh_private_troops,
             str(city_page): self.refresh_cities,
             str(domestic_page): self.domestic.refresh,
+            str(estate_page): self.estate.refresh,
         }
 
         def refresh_current_page(_):
@@ -288,13 +295,19 @@ class LiveTrainer:
         self.city_write_button.pack(side="right")
         troops = ttk.LabelFrame(frame, text="正式部队", padding=8)
         troops.pack(fill="both", expand=True, pady=(10, 0))
-        self.city_fill_button = ttk.Button(troops, text="补满本城正式部队", state="disabled",
+        troop_actions = ttk.Frame(troops)
+        troop_actions.pack(fill="x", pady=(0, 5))
+        self.city_recruitment_status = tk.StringVar()
+        ttk.Label(troop_actions, textvariable=self.city_recruitment_status,
+                  foreground="#b42318").pack(side="left")
+        self.city_fill_button = ttk.Button(troop_actions, text="补满本城正式部队", state="disabled",
                                            command=lambda: self.run(self.fill_city_troops))
-        self.city_fill_button.pack(anchor="e", pady=(0, 5))
+        self.city_fill_button.pack(side="right")
         troop_listing = ttk.Frame(troops)
         troop_listing.pack(fill="both", expand=True)
         columns = ("部队编号", "兵种", "军政负责人", "兵力", "士气", "经验", "征兵", "训练")
         self.city_troop_table = self.scrolling_table(troop_listing, columns)
+        self.city_troop_table.tag_configure("shortage", foreground="#b42318")
         for label in columns:
             self.city_troop_table.heading(label, text=label)
             self.city_troop_table.column(label, width=105, anchor="center")
@@ -330,15 +343,24 @@ class LiveTrainer:
         self.city_write_button.configure(state=state)
         self.city_fill_button.configure(state="disabled")
         self.city_troop_table.delete(*self.city_troop_table.get_children())
+        self.city_recruitment_status.set("")
         if city is None:
             return
         troops = self.game.city_troops(city)
+        reserve, grain, missing = needs(city, troops)
+        alert, details = recruitment_shortages(city, reserve, grain)
+        if alert and missing:
+            self.city_recruitment_status.set(f"{alert} · {details}")
         for troop in troops:
+            recruitment = "开" if troop.recruiting else "关"
+            shortage = alert and troop.strength < troop.capacity
+            if shortage:
+                recruitment = f"{recruitment} · {alert}"
             self.city_troop_table.insert("", "end", values=(
                 troop.identifier, troop.kind, troop.officer or "—", f"{troop.strength}/{troop.capacity}",
                 f"{troop.morale:.1f}/{troop.morale_limit}", f"{troop.experience}/{troop.experience_limit}",
-                "开" if troop.recruiting else "关", "开" if troop.training else "关",
-            ))
+                recruitment, "开" if troop.training else "关",
+            ), tags=("shortage",) if shortage else ())
         if troops:
             self.city_fill_button.configure(state="normal")
 
@@ -509,6 +531,8 @@ class LiveTrainer:
 
     def tick_vitals(self):
         self.vitals_timer = None
+        if self.closing:
+            return
         social = self.guaranteed_confession.get()
         forge = bool(self.forge.power and self.forge.power.enabled)
         if not (social or forge) or self.game is None or not self.game.is_running():
@@ -535,7 +559,7 @@ class LiveTrainer:
 
     def tick_unlimited_social(self):
         self.social_timer = None
-        if not self.unlimited_social.get():
+        if self.closing or not self.unlimited_social.get():
             return
         try:
             target = self.game.conversation_officer()
@@ -552,6 +576,8 @@ class LiveTrainer:
         self.social_timer = self.root.after(400, self.tick_unlimited_social)
 
     def run(self, callback):
+        if self.closing:
+            return
         try:
             callback()
         except (OSError, ValueError) as error:
@@ -559,25 +585,48 @@ class LiveTrainer:
             messagebox.showerror("操作未完成", str(error), parent=self.root)
 
     def close(self):
-        try:
-            self.domestic.disconnect()
-            if self.inventory:
-                self.inventory.finish_pending()
-            self.protagonist.finish_pending()
-            if self.game and self.game.is_running():
-                self.vitals.remote.finish_pending()
-                self.social_rules.remote.finish_pending()
-                if self.guaranteed_confession.get():
-                    self.social_rules.set_enabled(False)
-            self.forge.disconnect()
-        except (OSError, ValueError) as error:
-            self.status.set(str(error))
+        if self.closing:
             return
+        self.protagonist.finish_quantity()
+        self.closing = True
         self.stop_unlimited_social()
         self.stop_vitals()
+        self.domestic.cancel()
+        self.domestic.check.configure(state="disabled")
+        self.status.set("正在结束当前操作并关闭修改器…")
+        self.finish_close()
+
+    def finish_close(self):
+        if self.domestic.thread and self.domestic.thread.is_alive():
+            self.root.after(100, self.finish_close)
+            return
+        errors = []
+
+        def cleanup(operation):
+            try:
+                operation()
+            except (OSError, ValueError) as error:
+                errors.append(str(error))
+
+        cleanup(lambda: self.domestic.disconnect(closing=True))
+        if self.inventory:
+            cleanup(self.inventory.remote.close)
+        if self.protagonist.backend:
+            cleanup(self.protagonist.backend.inventory.remote.close)
+        if self.vitals:
+            cleanup(self.vitals.remote.close)
+        if self.social_rules:
+            cleanup(self.social_rules.remote.close)
+            if self.game and self.game.is_running() and self.guaranteed_confession.get():
+                cleanup(lambda: self.social_rules.set_enabled(False))
+        cleanup(self.forge.disconnect)
         if self.game:
             self.game.close()
-        self.root.destroy()
+        if errors:
+            self.status.set("关闭时未能完整恢复游戏选项。" + errors[0])
+            self.root.after(2000, self.root.destroy)
+        else:
+            self.root.destroy()
 
     def attach(self):
         self.domestic.disconnect()
@@ -625,6 +674,8 @@ class LiveTrainer:
             self.refresh_cities()
         if self.domestic.frame.winfo_ismapped():
             self.domestic.refresh()
+        if self.estate.frame.winfo_ismapped():
+            self.estate.refresh()
 
     def enable_connection_defaults(self):
         self.unlimited_social.set(True)
