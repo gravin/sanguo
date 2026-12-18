@@ -222,6 +222,16 @@ struct GovernorScoreWeights {
     int charisma{};
 };
 
+// 按武将 ID 保存在本地，仅用于智能分配。金兰页按成员选择，其他两页按关系对选择。
+struct AllocationExclusions {
+    std::unordered_set<std::uint16_t> oath_members;
+    std::unordered_set<std::uint32_t> affinity_pairs, parent_pairs;
+
+    [[nodiscard]] bool empty() const {
+        return oath_members.empty() && affinity_pairs.empty() && parent_pairs.empty();
+    }
+};
+
 // 可调的三类城市人员配置。人员权重看三类之间的相对比例；四维是0～100等效目标。
 struct CityManagementConfig {
     GovernorScoreWeights frontline_governor{70, 15, 10, 5, 0};
@@ -320,7 +330,8 @@ public:
         const std::unordered_set<std::uint16_t>& city_ids,
         bool redistribute_resources = true,
         bool preserve_current_governors = false,
-        const CityManagementConfig& config = CityManagementConfig{});
+        const CityManagementConfig& config = CityManagementConfig{},
+        const AllocationExclusions& exclusions = {});
 
     [[nodiscard]] const std::vector<Officer>& officers() const;
     [[nodiscard]] const Officer* find_officer(std::uint16_t id) const;

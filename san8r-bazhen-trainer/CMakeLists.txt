@@ -50,6 +50,9 @@ add_library(bazhen_core STATIC
     src/officer_allocation.hpp
     src/historical_factions.hpp
     src/relation_circles.hpp
+    src/allocation_relations.hpp
+    src/allocation_settings.cpp
+    src/allocation_settings.hpp
     src/resource_allocation.hpp
     src/spouse_rules.hpp
     src/tactician_matching.hpp
@@ -94,6 +97,9 @@ add_executable(BaZhenTacticianMatchingTest src/tactician_matching_test.cpp)
 # 有向圈子及亲子召唤规则的离线回归，不连接游戏。
 add_executable(BaZhenRelationCirclesTest src/relation_circles_test.cpp)
 
+add_executable(BaZhenAllocationRelationsTest src/allocation_relations_test.cpp)
+target_link_libraries(BaZhenAllocationRelationsTest PRIVATE bazhen_core)
+
 # 金兰弹窗整组勾选与4人上限的离线回归，不连接游戏。
 add_executable(BaZhenOathSelectionTest src/oath_selection_test.cpp)
 
@@ -120,6 +126,7 @@ add_test(NAME officer_allocation COMMAND BaZhenOfficerAllocationTest)
 add_test(NAME governor_matching COMMAND BaZhenGovernorMatchingTest)
 add_test(NAME tactician_matching COMMAND BaZhenTacticianMatchingTest)
 add_test(NAME relation_circles COMMAND BaZhenRelationCirclesTest)
+add_test(NAME allocation_relations COMMAND BaZhenAllocationRelationsTest)
 add_test(NAME oath_selection COMMAND BaZhenOathSelectionTest)
 add_test(NAME spouse_rules COMMAND BaZhenSpouseRulesTest)
 add_test(NAME affinity_removal COMMAND BaZhenAffinityRemovalTest)
@@ -139,6 +146,7 @@ if(MINGW)
     target_link_options(BaZhenGovernorMatchingTest PRIVATE -static-libgcc -static-libstdc++)
     target_link_options(BaZhenTacticianMatchingTest PRIVATE -static-libgcc -static-libstdc++)
     target_link_options(BaZhenRelationCirclesTest PRIVATE -static-libgcc -static-libstdc++)
+    target_link_options(BaZhenAllocationRelationsTest PRIVATE -static-libgcc -static-libstdc++)
     target_link_options(BaZhenOathSelectionTest PRIVATE -static-libgcc -static-libstdc++)
     target_link_options(BaZhenSpouseRulesTest PRIVATE -static-libgcc -static-libstdc++)
     target_link_options(BaZhenAffinityRemovalTest PRIVATE -static-libgcc -static-libstdc++)
@@ -147,7 +155,7 @@ if(MINGW)
     target_link_options(BaZhenDemandRenderTest PRIVATE -static-libgcc -static-libstdc++)
     target_link_options(BaZhenUiDemandTest PRIVATE -static-libgcc -static-libstdc++)
     get_filename_component(MINGW_RUNTIME_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
-    foreach(target BaZhen BaZhenLiveTest BaZhenAllocationTest BaZhenOfficerAllocationTest BaZhenGovernorMatchingTest BaZhenTacticianMatchingTest BaZhenRelationCirclesTest BaZhenOathSelectionTest BaZhenSpouseRulesTest BaZhenAffinityRemovalTest BaZhenResourceAllocationTest BaZhenCityClassificationTest BaZhenDemandRenderTest BaZhenUiDemandTest)
+    foreach(target BaZhen BaZhenLiveTest BaZhenAllocationTest BaZhenOfficerAllocationTest BaZhenGovernorMatchingTest BaZhenTacticianMatchingTest BaZhenRelationCirclesTest BaZhenAllocationRelationsTest BaZhenOathSelectionTest BaZhenSpouseRulesTest BaZhenAffinityRemovalTest BaZhenResourceAllocationTest BaZhenCityClassificationTest BaZhenDemandRenderTest BaZhenUiDemandTest)
         add_custom_command(TARGET ${target} POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${MINGW_RUNTIME_DIR}/libwinpthread-1.dll"
@@ -156,7 +164,7 @@ if(MINGW)
     endforeach()
 endif()
 
-foreach(target imgui bazhen_core BaZhen BaZhenLiveTest BaZhenAllocationTest BaZhenOfficerAllocationTest BaZhenGovernorMatchingTest BaZhenTacticianMatchingTest BaZhenRelationCirclesTest BaZhenOathSelectionTest BaZhenSpouseRulesTest BaZhenAffinityRemovalTest BaZhenResourceAllocationTest BaZhenCityClassificationTest BaZhenDemandRenderTest BaZhenUiDemandTest)
+foreach(target imgui bazhen_core BaZhen BaZhenLiveTest BaZhenAllocationTest BaZhenOfficerAllocationTest BaZhenGovernorMatchingTest BaZhenTacticianMatchingTest BaZhenRelationCirclesTest BaZhenAllocationRelationsTest BaZhenOathSelectionTest BaZhenSpouseRulesTest BaZhenAffinityRemovalTest BaZhenResourceAllocationTest BaZhenCityClassificationTest BaZhenDemandRenderTest BaZhenUiDemandTest)
     # 两套编译器都开启较严格警告。/utf-8 保证中文源码和字符串按 UTF-8 解释；
     # WIN32_LEAN_AND_MEAN/NOMINMAX 则减少 Windows.h 内容及 min/max 宏冲突。
     if(MSVC)

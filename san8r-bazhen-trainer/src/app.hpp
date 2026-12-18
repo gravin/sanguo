@@ -98,10 +98,12 @@ private:
     // 武将列表的城市多选筛选；候选城市与人员管理页使用同一份城市快照。
     std::unordered_set<std::uint16_t> officer_city_filter_selected_;
 
-    // 六个主页面互斥：普通武将列表、金兰管理、相生管理、关系圈、太守管理、人员管理。
+    // 七个主页面互斥：普通武将列表、金兰管理、相生管理、父子管理、关系圈、太守管理、人员管理。
     bool oath_view_{};
     std::vector<OathGroup> oath_groups_;
     bool affinity_view_{};
+    bool parent_view_{};
+    std::vector<AffinityGroup> parent_groups_;
     std::vector<AffinityGroup> affinity_groups_;
     bool relation_circle_view_{};
     std::vector<RelationCircle> relation_circles_;
@@ -109,8 +111,8 @@ private:
     bool city_management_view_{};
     // 普通武将列表点击“关系”数量时，用完整关系快照显示关系类型和对方武将。
     std::uint16_t relation_list_officer_id_{};
-    // 相生页选择的是“关系对”而非单个武将，因此使用压缩后的 32 位 pair key。
-    std::unordered_set<std::uint32_t> selected_affinities_;
+    // 相生和父子页选择的是“关系对”而非单个武将，因此使用压缩后的 32 位 pair key。
+    std::unordered_set<std::uint32_t> selected_pairs_;
 
     // 新建相生圈先单选主武将；已有圈的添加入口直接进入相生武将多选。
     // 弹窗的临时状态在关闭/取消时全部清空，
@@ -155,6 +157,10 @@ private:
     bool city_management_resources_{true};
     bool city_management_preserve_governors_{true};
     CityManagementConfig city_management_config_;
+    // 仅缓存当前剧本存在的关系。保存时合并磁盘文件中其他剧本的记录。
+    AllocationExclusions allocation_exclusions_;
+    std::string allocation_settings_error_;
+    void filter_allocation_exclusions();
 
     // 常驻功能不是给内存“冻结值”，而是每隔 0.25 秒安全检查并按需补写。
     bool unlimited_talk_{};

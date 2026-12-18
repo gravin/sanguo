@@ -4,6 +4,7 @@
 #include "officer_allocation.hpp"
 #include "historical_factions.hpp"
 #include "relation_circles.hpp"
+#include "allocation_relations.hpp"
 #include "resource_allocation.hpp"
 #include "spouse_rules.hpp"
 #include "tactician_matching.hpp"
@@ -697,13 +698,6 @@ OperationResult GameMemory::refresh_officers() {
         }
     }
 
-    // 列表中的完整关系数量和关系组核心排序必须在刷新时统一生成，不能只在
-    // 打开关系弹窗后临时统计。两端都属于当前有效武将时才显示和计数。
-    std::unordered_map<std::uintptr_t, std::size_t> next_index_by_address;
-    next_index_by_address.reserve(next.size());
-    for (std::size_t index = 0; index < next.size(); ++index) {
-        next_index_by_address.emplace(next[index].address, index);
-    }
     std::vector<DynamicRelation> dynamic_relations;
     const auto dynamic_scanned = scan_dynamic_relations(dynamic_relations);
     if (!dynamic_scanned.ok) {
@@ -714,125 +708,7 @@ OperationResult GameMemory::refresh_officers() {
     if (!fixed_scanned.ok) {
         return fixed_scanned;
     }
-    std::vector<std::unordered_set<std::uintptr_t>> oath_neighbors(next.size());
-    std::vector<std::unordered_set<std::uintptr_t>> affinity_neighbors(next.size());
-    std::unordered_set<std::uint64_t> affinity_exempt_pairs;
-    std::vector<CircleEdge> circle_peers;
-    std::vector<CircleEdge> circle_parent_children;
-    const auto relation_priority = [](OfficerRelationType type) {
-        switch (type) {
-            case OfficerRelationType::Oath:
-                return 5;
-            case OfficerRelationType::FatherChild:
-            case OfficerRelationType::MotherChild:
-                return 4;
-            case OfficerRelationType::Spouse:
-                return 3;
-            case OfficerRelationType::Affinity:
-                return 2;
-        }
-        return 0;
-    };
-    const auto append_relation = [&](std::size_t owner,
-                                     std::size_t related,
-                                     OfficerRelationType type) {
-        auto& relations = next[owner].relations;
-        const auto existing = std::find_if(
-            relations.begin(), relations.end(), [&](const OfficerRelation& relation) {
-                return relation.related_id == next[related].id;
-            });
-        if (existing == relations.end()) {
-            relations.push_back({type, next[related].id});
-        } else if (relation_priority(type) > relation_priority(existing->type)) {
-            // 游戏底层可能同时保存同一对武将的普通相生和金兰/配偶等关系。
-            // 列表按“关联武将”去重，只保留金兰>父母子女>配偶>相生的最强类型。
-            existing->type = type;
-        }
-    };
-    const auto append_bidirectional_relation = [&](std::size_t left,
-                                                   std::size_t right,
-                                                   OfficerRelationType type) {
-        if (type == OfficerRelationType::Oath || type == OfficerRelationType::Affinity ||
-            type == OfficerRelationType::Spouse) {
-            // 独立保存原始非亲子边，不能被显示层的“最强关系”去重覆盖。
-            circle_peers.emplace_back(left, right);
-        }
-        append_relation(left, right, type);
-        append_relation(right, left, type);
-    };
-    for (const auto& relation : dynamic_relations) {
-        if (relation.type == 1 || relation.type == 2) {
-            affinity_exempt_pairs.insert(pair_key(relation.left, relation.right));
-        }
-        if (relation.type != 1 && relation.type != 2) {
-            continue;
-        }
-        const auto left = next_index_by_address.find(relation.left);
-        const auto right = next_index_by_address.find(relation.right);
-        if (left == next_index_by_address.end() ||
-            right == next_index_by_address.end() || left->second == right->second) {
-            continue;
-        }
-        if (relation.type == 1) {
-            oath_neighbors[left->second].insert(relation.right);
-            oath_neighbors[right->second].insert(relation.left);
-            append_bidirectional_relation(
-                left->second, right->second, OfficerRelationType::Oath);
-        } else {
-            append_bidirectional_relation(
-                left->second, right->second, OfficerRelationType::Spouse);
-        }
-    }
-    for (const auto& relation : fixed_relations) {
-        if (relation.type != 2) {
-            continue;
-        }
-        const auto left = next_index_by_address.find(relation.left);
-        const auto right = next_index_by_address.find(relation.right);
-        if (left == next_index_by_address.end() ||
-            right == next_index_by_address.end() || left->second == right->second) {
-            continue;
-        }
-        append_bidirectional_relation(
-            left->second, right->second, OfficerRelationType::Affinity);
-        if (!affinity_exempt_pairs.contains(pair_key(relation.left, relation.right))) {
-            affinity_neighbors[left->second].insert(relation.right);
-            affinity_neighbors[right->second].insert(relation.left);
-        }
-    }
-    // 游戏只在子女对象里保存父母指针；这里从子女向父母读取后同时补入反向
-    // 条目，使马腾等父母能统计到马休、马超、马铁，而不依赖游戏界面的单向显示。
-    for (std::size_t child = 0; child < next.size(); ++child) {
-        for (const auto [parent_address, type] : {
-                 std::pair{next[child].father_address,
-                           OfficerRelationType::FatherChild},
-                 std::pair{next[child].mother_address,
-                           OfficerRelationType::MotherChild}}) {
-            const auto parent = next_index_by_address.find(parent_address);
-            if (parent != next_index_by_address.end() && parent->second != child) {
-                circle_parent_children.emplace_back(parent->second, child);
-                append_bidirectional_relation(child, parent->second, type);
-            }
-        }
-    }
-    const auto circle_summons =
-        build_circle_summons(next.size(), circle_peers, circle_parent_children);
-    for (std::size_t index = 0; index < next.size(); ++index) {
-        next[index].oath_count = oath_neighbors[index].size();
-        next[index].affinity_count = affinity_neighbors[index].size();
-        std::sort(
-            next[index].relations.begin(),
-            next[index].relations.end(),
-            [](const OfficerRelation& left, const OfficerRelation& right) {
-                return left.type != right.type
-                           ? left.type < right.type
-                           : left.related_id < right.related_id;
-            });
-        next[index].relation_count = next[index].relations.size();
-        for (const auto neighbor : circle_summons[index]) {
-            next[index].circle_summon_ids.push_back(next[neighbor].id);
-        }
-    }
+    rebuild_officer_relations(next, dynamic_relations, fixed_relations, {});
 
     officers_ = std::move(next);
     snapshot_dynamic_relations_ = std::move(dynamic_relations);
@@ -1678,7 +1554,8 @@ OperationResult GameMemory::auto_manage_cities(
     const std::unordered_set<std::uint16_t>& city_ids,
     bool redistribute_resources,
     bool preserve_current_governors,
-    const CityManagementConfig& config) {
+    const CityManagementConfig& config,
+    const AllocationExclusions& exclusions) {
     // =========================================================================
     // 一键管理人员：本函数使用的完整分配原则
     // =========================================================================
@@ -1851,8 +1728,17 @@ OperationResult GameMemory::auto_manage_cities(
         std::uint16_t new_status{kCommonOfficerStatus};
         bool immovable{};
     };
+    // 在完整快照副本上先过滤原始边，再判定亲子召唤方向、最强关系及核心排序。
+    // 后续扩圈、太守关系加分、两轮军师匹配都只读取这份规划数据。
+    std::vector<Officer> allocation_officers;
+    if (!exclusions.empty()) {
+        allocation_officers = officers_;
+        rebuild_officer_relations(allocation_officers, snapshot_dynamic_relations_,
+                                  snapshot_fixed_relations_, exclusions);
+    }
     std::vector<PlannedOfficer> pool;
-    for (const auto& officer : officers_) {
+    const auto& candidates = exclusions.empty() ? officers_ : allocation_officers;
+    for (const auto& officer : candidates) {
         if (officer.force_address != player_force ||
             !city_index_by_address.contains(officer.city_address)) {
             continue;
@@ -1918,7 +1804,7 @@ OperationResult GameMemory::auto_manage_cities(
             return city.type == CityType::Frontline;
         }));
 
-    // 亲子方向已在refresh_officers的完整快照上判定；这里仅限制召唤目标到勾选池。
+    // 亲子方向已在完整快照上判定；这里仅限制召唤目标到勾选池。
     CircleAdjacency combined_adjacency(pool.size());
     for (std::size_t index = 0; index < pool.size(); ++index) {
         for (const auto related_id : pool[index].source->circle_summon_ids) {

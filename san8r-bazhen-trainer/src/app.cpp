@@ -2,6 +2,8 @@
 #include "ui_config.hpp"
 #include "demand_render.hpp"
 #include "ability_value.hpp"
+#include "allocation_relations.hpp"
+#include "allocation_settings.hpp"
 
 #include <imgui.h>
 
@@ -261,17 +263,8 @@ std::string ascii_lower(std::string_view value) {
     return result;
 }
 
-std::uint32_t affinity_pair_key(std::uint16_t left, std::uint16_t right) {
-    // 两个 16 位武将 ID 可无损压进一个 32 位整数。先排序，所以 A-B 与 B-A
-    // 生成同一个键；高 16 位存较小 ID，低 16 位存较大 ID。
-    if (left > right) {
-        std::swap(left, right);
-    }
-    return (static_cast<std::uint32_t>(left) << 16) | right;
-}
-
-AffinityPair affinity_pair_from_key(std::uint32_t key) {
-    // 与 affinity_pair_key 相反：右移取高 16 位，按位与 0xFFFF 取低 16 位。
+AffinityPair relation_pair_from_key(std::uint32_t key) {
+    // 与 relation_pair_key 相反：右移取高 16 位，按位与 0xFFFF 取低 16 位。
     return {static_cast<std::uint16_t>(key >> 16), static_cast<std::uint16_t>(key & 0xFFFF)};
 }
 
@@ -420,16 +413,21 @@ OperationResult App::refresh_views(bool reread_officers) {
     if (!result.ok) return result;
     result = memory_.read_affinity_groups(snapshot_affinity_groups_);
     if (!result.ok) return result;
+    parent_groups_ = parent_child_groups(memory_.officers());
     snapshot_affinity_counts_.clear();
     snapshot_affinity_pairs_.clear();
     for (const auto& group : snapshot_affinity_groups_) {
         for (const auto id : group.related_ids) {
-            if (snapshot_affinity_pairs_.insert(affinity_pair_key(group.primary_id, id)).second) {
+            if (snapshot_affinity_pairs_.insert(relation_pair_key(group.primary_id, id)).second) {
                 ++snapshot_affinity_counts_[group.primary_id];
                 ++snapshot_affinity_counts_[id];
             }
         }
     }
+    // 每次连接和刷新都从磁盘读取，剧本中暂时不存在的关系只从界面副本中过滤。
+    const auto loaded = load_allocation_settings(allocation_settings_path(), allocation_exclusions_);
+    allocation_settings_error_ = loaded.message;
+    filter_allocation_exclusions();
     oath_groups_ = snapshot_oath_groups_;
     affinity_groups_ = snapshot_affinity_groups_;
     std::unordered_set<std::uint16_t> live_cities;
@@ -442,6 +440,23 @@ OperationResult App::refresh_views(bool reread_officers) {
         governor_management_city_id_ = governor_management_officer_id_ = 0;
     }
     return {true, "武将、城市和关系列表已刷新。"};
+}
+
+void App::filter_allocation_exclusions() {
+    auto& excluded = allocation_exclusions_;
+    std::erase_if(excluded.affinity_pairs,
+        [&](auto key) { return !snapshot_affinity_pairs_.contains(key); });
+    std::erase_if(excluded.oath_members, [&](auto id) {
+        const auto* officer = memory_.find_officer(id);
+        return !officer || officer->oath_count == 0;
+    });
+    std::erase_if(excluded.parent_pairs, [&](auto key) {
+        const auto pair = relation_pair_from_key(key);
+        const auto* a = memory_.find_officer(pair.left_id);
+        const auto* b = memory_.find_officer(pair.right_id);
+        return !a || !b || (a->father_address != b->address && a->mother_address != b->address &&
+                            b->father_address != a->address && b->mother_address != a->address);
+    });
 }
 
 OperationResult App::after_edit(OperationResult result) {
@@ -1006,6 +1021,7 @@ void App::render() {
                              : city_management_view_    ? "八阵图 · 人员管理"
                              : relation_circle_view_    ? "八阵图 · 关系圈"
                              : oath_view_               ? "八阵图 · 金兰与配偶管理"
+                             : parent_view_             ? "八阵图 · 父子管理"
                              : affinity_view_           ? "八阵图 · 相生管理"
                                                         : "八阵图 · 三国志8 重制版修改器";
     ImGui::TextUnformatted(page_title);
@@ -1017,7 +1033,8 @@ void App::render() {
     // 状态，再连接、读取武将与城市，并默认进入人员管理页且全选当前势力城市。
     if (ImGui::Button(memory_.attached() ? "重新 Attach" : "Attach")) {
         selected_.clear();
-        selected_affinities_.clear();
+        selected_pairs_.clear();
+        allocation_settings_error_.clear();
         reset_affinity_add();
         reset_oath_add();
         city_management_cities_.clear();
@@ -1036,6 +1053,7 @@ void App::render() {
         city_management_view_ = false;
         oath_view_ = false;
         oath_groups_.clear();
+        parent_view_ = false;
         affinity_view_ = false;
         affinity_groups_.clear();
         relation_circle_view_ = false;
@@ -1070,10 +1088,19 @@ void App::render() {
         set_status(refresh_views());
         city_officer_list_city_id_ = city_relation_list_officer_id_ = 0;
     }
-    ImGui::SameLine();
-    // 六个固定按钮作为同级页面导航；当前页使用选中底色，不再把按钮文字
+    // 较窄的窗口允许导航按钮换行，确保新增的父子页不会挤掉人员管理和断开按钮。
+    const auto continue_line = [](const char* label, float extra = 0.0F) {
+        const auto& style = ImGui::GetStyle();
+        const float next_width = ImGui::CalcTextSize(label).x + 2 * style.FramePadding.x + extra;
+        if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + next_width <=
+            ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x) {
+            ImGui::SameLine();
+        }
+    };
+    // 七个固定按钮作为同级页面导航；当前页使用选中底色，不再把按钮文字
     // 改成“返回武将列表”。从关系页进入武将列表时仍会带回已选武将并置顶。
-    const auto page_button = [](const char* label, bool active) {
+    const auto page_button = [&](const char* label, bool active) {
+        continue_line(label);
         if (active) {
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.70F, 0.82F, 0.94F, 1.0F));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.66F, 0.79F, 0.93F, 1.0F));
@@ -1085,17 +1112,17 @@ void App::render() {
         }
         return clicked;
     };
-    const bool officer_view = !oath_view_ && !affinity_view_ && !relation_circle_view_ &&
+    const bool officer_view = !oath_view_ && !affinity_view_ && !parent_view_ && !relation_circle_view_ &&
                               !governor_management_view_ && !city_management_view_;
     if (page_button("武将列表", officer_view) && !officer_view) {
-        if (affinity_view_) {
+        if (affinity_view_ || parent_view_) {
             selected_.clear();
-            for (const auto key : selected_affinities_) {
-                const AffinityPair pair = affinity_pair_from_key(key);
+            for (const auto key : selected_pairs_) {
+                const AffinityPair pair = relation_pair_from_key(key);
                 selected_.insert(pair.left_id);
                 selected_.insert(pair.right_id);
             }
-            selected_affinities_.clear();
+            selected_pairs_.clear();
         } else if (city_management_view_ || governor_management_view_) {
             city_management_selected_.clear();
             officer_city_filter_selected_.clear();
@@ -1111,10 +1138,11 @@ void App::render() {
             governor_management_city_page_ = 0;
             governor_management_filter_[0] = '\0';
         } else {
-            selected_affinities_.clear();
+            selected_pairs_.clear();
         }
         oath_view_ = false;
         oath_groups_.clear();
+        parent_view_ = false;
         affinity_view_ = false;
         affinity_groups_.clear();
         relation_circle_view_ = false;
@@ -1131,14 +1159,14 @@ void App::render() {
                                   " 名武将带回列表并置顶。"});
         }
     }
-    ImGui::SameLine();
     if (page_button("管理金兰", oath_view_) && !oath_view_) {
         selected_.clear();
-        selected_affinities_.clear();
+        selected_pairs_.clear();
         oath_groups_ = snapshot_oath_groups_;
         OperationResult result{memory_.attached(), "已切换到金兰与配偶管理（使用本地快照）。"};
         if (result.ok) {
             oath_view_ = true;
+            parent_view_ = false;
             affinity_view_ = false;
             affinity_groups_.clear();
             relation_circle_view_ = false;
@@ -1152,14 +1180,17 @@ void App::render() {
         }
         set_status(std::move(result));
     }
-    ImGui::SameLine();
-    if (page_button("管理相生", affinity_view_) && !affinity_view_) {
+    const bool open_affinity = page_button("管理相生", affinity_view_) && !affinity_view_;
+    const bool open_parent = page_button("管理父子", parent_view_) && !parent_view_;
+    if (open_affinity || open_parent) {
         selected_.clear();
-        selected_affinities_.clear();
+        selected_pairs_.clear();
         affinity_groups_ = snapshot_affinity_groups_;
-        OperationResult result{memory_.attached(), "已切换到相生管理（使用本地快照）。"};
+        OperationResult result{memory_.attached(), open_parent
+            ? "父母与子女关系只读，可调整智能分配。" : "已切换到相生管理（使用本地快照）。"};
         if (result.ok) {
-            affinity_view_ = true;
+            parent_view_ = open_parent;
+            affinity_view_ = open_affinity;
             oath_view_ = false;
             oath_groups_.clear();
             relation_circle_view_ = false;
@@ -1174,16 +1205,16 @@ void App::render() {
         }
         set_status(std::move(result));
     }
-    ImGui::SameLine();
     if (page_button("关系圈", relation_circle_view_) && !relation_circle_view_) {
         selected_.clear();
-        selected_affinities_.clear();
+        selected_pairs_.clear();
         circle_cache_key_.reset();
         OperationResult result{memory_.attached(), "已切换到关系圈（使用本地快照）。"};
         if (result.ok) {
             relation_circle_view_ = true;
             oath_view_ = false;
             oath_groups_.clear();
+            parent_view_ = false;
             affinity_view_ = false;
             affinity_groups_.clear();
             governor_management_view_ = false;
@@ -1200,7 +1231,6 @@ void App::render() {
         }
         set_status(std::move(result));
     }
-    ImGui::SameLine();
     if (page_button("管理太守", governor_management_view_) && !governor_management_view_) {
         OperationResult result{memory_.attached(), "已切换到太守管理（使用本地快照）。"};
         if (result.ok) {
@@ -1216,18 +1246,18 @@ void App::render() {
             city_management_view_ = false;
             oath_view_ = false;
             oath_groups_.clear();
+            parent_view_ = false;
             affinity_view_ = false;
             affinity_groups_.clear();
             relation_circle_view_ = false;
             relation_circles_.clear();
             selected_.clear();
-            selected_affinities_.clear();
+            selected_pairs_.clear();
             faction_filter_.clear();
             filter_[0] = '\0';
         }
         set_status(std::move(result));
     }
-    ImGui::SameLine();
     if (page_button("管理人员", city_management_view_) && !city_management_view_) {
         OperationResult result{memory_.attached(), "已切换到人员管理（使用本地快照）。"};
         if (result.ok) {
@@ -1243,12 +1273,13 @@ void App::render() {
             governor_management_view_ = false;
             oath_view_ = false;
             oath_groups_.clear();
+            parent_view_ = false;
             affinity_view_ = false;
             affinity_groups_.clear();
             relation_circle_view_ = false;
             relation_circles_.clear();
             selected_.clear();
-            selected_affinities_.clear();
+            selected_pairs_.clear();
             faction_filter_.clear();
             filter_[0] = '\0';
         }
@@ -1258,7 +1289,7 @@ void App::render() {
                 "金兰/相生/父母/"
                 "配偶关系组，随后确定太守、军师，并按可配置的城市权重、四维目标"
                 "与隐藏相性分配剩余人员。资源只在所选城市之间守恒重分配。");
-    ImGui::SameLine();
+    continue_line("Detach");
     // Detach 关闭进程 HANDLE，并清空所有页面/常驻状态，避免 UI 保留无效快照。
     if (ImGui::Button("Detach")) {
         memory_.detach();
@@ -1267,6 +1298,7 @@ void App::render() {
         snapshot_oath_groups_.clear();
         snapshot_spouse_groups_.clear();
         reset_spouse_add();
+        parent_groups_.clear();
         snapshot_affinity_groups_.clear();
         snapshot_affinity_counts_.clear();
         snapshot_affinity_pairs_.clear();
@@ -1274,7 +1306,8 @@ void App::render() {
         rows_cache_key_.reset();
         governor_rows_key_.reset();
         selected_.clear();
-        selected_affinities_.clear();
+        selected_pairs_.clear();
+        allocation_settings_error_.clear();
         reset_affinity_add();
         reset_oath_add();
         city_management_cities_.clear();
@@ -1293,6 +1326,7 @@ void App::render() {
         city_management_view_ = false;
         oath_view_ = false;
         oath_groups_.clear();
+        parent_view_ = false;
         affinity_view_ = false;
         affinity_groups_.clear();
         relation_circle_view_ = false;
@@ -1306,7 +1340,7 @@ void App::render() {
     }
     ImGui::EndDisabled();
 
-    ImGui::SameLine();
+    continue_line(memory_.attached() ? "已连接 · PID 000000 · 0000 名武将" : "未连接");
     if (memory_.attached()) {
         ImGui::TextColored(ImVec4(0.12F, 0.48F, 0.24F, 1.0F), "已连接 · PID %lu · %zu 名武将",
             static_cast<unsigned long>(memory_.process_id()),
@@ -1382,11 +1416,20 @@ void App::render() {
                                   : city_management_view_    ? "人员管理"
                                   : relation_circle_view_    ? "关系圈"
                                   : oath_view_               ? "金兰与配偶关系"
+                                  : parent_view_             ? "父母与子女"
                                   : affinity_view_           ? "相生关系"
                                                              : "武将列表";
     ImGui::TextColored(ImVec4(0.20F, 0.28F, 0.36F, 1.0F), "%s", main_panel_title);
     ImGui::Separator();
-    // 武将、金兰、相生和关系圈页共用筛选；两个管理页绘制各自的专用面板。
+    auto& exclusions = allocation_exclusions_;
+    auto& excluded_pairs = parent_view_ ? exclusions.parent_pairs : exclusions.affinity_pairs;
+    const bool pair_view = affinity_view_ || parent_view_;
+    const auto& pair_groups = parent_view_ ? parent_groups_ : affinity_groups_;
+    constexpr ImVec4 exclusion_color{0.65F, 0.16F, 0.055F, 1.0F};
+    if ((pair_view || oath_view_ || city_management_view_) && !allocation_settings_error_.empty()) {
+        ImGui::TextColored(exclusion_color, "%s 请检查后刷新。", allocation_settings_error_.c_str());
+    }
+    // 武将、金兰、相生、父子和关系圈页共用筛选；两个管理页绘制各自的专用面板。
     if (!city_management_view_ && !governor_management_view_) {
         ImGui::SetNextItemWidth(ui::scaled(230.0F));
         ImGui::InputTextWithHint("##filter", "搜索武将 / 阵营 / ID", filter_, sizeof(filter_));
@@ -1513,7 +1556,7 @@ void App::render() {
             rows_cache_key_.reset();
             }
         }
-        ImGui::SameLine();
+        continue_line("选择筛选结果   清空选择   已选 000 对亲子", ui::scaled(35.0F));
         // 在普通页选择可见武将；金兰页只要组内一人匹配就选整组；相生页只要
         // 主武将或任一关联武将匹配，就选中该主武将显示的全部关系。
         if (ImGui::Button("选择筛选结果")) {
@@ -1523,8 +1566,8 @@ void App::render() {
                         selected_.insert(member.officer_id);
                     }
                 }
-            } else if (affinity_view_) {
-                for (const auto& group : affinity_groups_) {
+            } else if (pair_view) {
+                for (const auto& group : pair_groups) {
                     const Officer* primary = memory_.find_officer(group.primary_id);
                     bool visible = primary && matches_filter(*primary);
                     for (const auto id : group.related_ids) {
@@ -1533,8 +1576,8 @@ void App::render() {
                     }
                     if (visible) {
                         for (const auto related_id : group.related_ids) {
-                            selected_affinities_.insert(
-                                affinity_pair_key(group.primary_id, related_id));
+                            selected_pairs_.insert(
+                                relation_pair_key(group.primary_id, related_id));
                         }
                     }
                 }
@@ -1560,13 +1603,13 @@ void App::render() {
         ImGui::SameLine();
         if (ImGui::Button("清空选择")) {
             selected_.clear();
-            selected_affinities_.clear();
+            selected_pairs_.clear();
         }
         ImGui::SameLine();
         // 同一位置根据当前页面显示不同批量按钮，避免用户在错误页面执行不相干操作。
         // BeginDisabled/EndDisabled 之间的控件仍会绘制，但不能点击。
-        if (affinity_view_) {
-            ImGui::Text("已选 %zu 组相生", selected_affinities_.size());
+        if (pair_view) {
+            ImGui::Text(parent_view_ ? "已选 %zu 对亲子" : "已选 %zu 组相生", selected_pairs_.size());
         } else {
             ImGui::Text("已选 %zu", selected_.size());
         }
@@ -1587,16 +1630,16 @@ void App::render() {
             }
             ImGui::EndDisabled();
             ImGui::SameLine();
-            ImGui::BeginDisabled(!memory_.attached() || selected_affinities_.empty());
+            ImGui::BeginDisabled(!memory_.attached() || selected_pairs_.empty());
             if (ImGui::Button("移除选中相生")) {
                 std::vector<AffinityPair> pairs;
-                pairs.reserve(selected_affinities_.size());
-                for (const auto key : selected_affinities_) {
-                    pairs.push_back(affinity_pair_from_key(key));
+                pairs.reserve(selected_pairs_.size());
+                for (const auto key : selected_pairs_) {
+                    pairs.push_back(relation_pair_from_key(key));
                 }
                 OperationResult result = after_edit(memory_.remove_affinities(pairs));
                 if (result.ok) {
-                    selected_affinities_.clear();
+                    selected_pairs_.clear();
                     const OperationResult refreshed =
                         memory_.read_affinity_groups(affinity_groups_);
                     if (!refreshed.ok) {
@@ -1612,7 +1655,7 @@ void App::render() {
             ImGui::SameLine();
             if (ImGui::Button("刷新相生")) {
                 set_status(refresh_views());
-                selected_affinities_.clear();
+                selected_pairs_.clear();
             }
         } else if (oath_view_) {
             ImGui::BeginDisabled(!memory_.attached());
@@ -1664,6 +1707,13 @@ void App::render() {
                 set_status(refresh_views());
                 selected_.clear();
             }
+        } else if (parent_view_) {
+            if (ImGui::Button("刷新父子")) {
+                set_status(refresh_views());
+                selected_pairs_.clear();
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("勾选父母可选整组，勾选子女只选当前一对。");
         } else if (relation_circle_view_) {
             if (ImGui::Button("刷新关系圈")) {
                 set_status(refresh_views());
@@ -1697,6 +1747,66 @@ void App::render() {
                 "8 格），空间不足时不会写入。");
             ImGui::EndDisabled();
         }
+        if (pair_view || oath_view_) {
+            // 独立一行，与真正修改游戏关系的按钮分开。操作后取消勾选，避免误删关系。
+            const auto allocation_controls = [&](auto& selected, auto field) {
+                const auto& excluded = exclusions.*field;
+                const auto removed = std::count_if(selected.begin(), selected.end(),
+                    [&](auto id) { return excluded.contains(id); });
+                const auto change = [&](bool remove) {
+                    const auto path = allocation_settings_path();
+                    AllocationExclusions updated;
+                    auto result = load_allocation_settings(path, updated);
+                    if (!result.ok) {
+                        allocation_settings_error_ = result.message;
+                        set_status(std::move(result));
+                        return;
+                    }
+                    auto& records = updated.*field;
+                    for (const auto id : selected) {
+                        if (remove) records.insert(id);
+                        else records.erase(id);
+                    }
+                    result = save_allocation_settings(path, updated);
+                    if (!result.ok) {
+                        set_status(std::move(result));
+                        return;
+                    }
+                    allocation_settings_error_.clear();
+                    exclusions = std::move(updated);
+                    filter_allocation_exclusions();
+                    selected.clear();
+                    set_status({true, remove ? "已保存到本地。智能分配将忽略所选关系，游戏关系保留。"
+                                             : "已恢复分配并保存到本地。"});
+                };
+                ImGui::BeginDisabled(!memory_.attached() ||
+                                     static_cast<std::size_t>(removed) == selected.size());
+                ImGui::PushStyleColor(ImGuiCol_Button, exclusion_color);
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.77F, 0.22F, 0.08F, 1));
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.52F, 0.12F, 0.04F, 1));
+                ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32_WHITE);
+                if (ImGui::Button("分配移除")) change(true);
+                ImGui::PopStyleColor(4);
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                ImGui::BeginDisabled(!memory_.attached() || removed == 0);
+                if (ImGui::Button("恢复分配")) change(false);
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                ImGui::TextColored(excluded.empty() ? ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled)
+                                                    : exclusion_color,
+                    oath_view_ ? "已移除 %zu 名成员的金兰关系 · 本地保存" : "已移除 %zu 对 · 本地保存",
+                    excluded.size());
+                help_marker("橙色行仅在智能分配中忽略，游戏关系保留，武将仍可调动和任职。"
+                            "其他关系或选拔结果仍可能使双方同城。设置按武将 ID 保存，重连和重启后保留。");
+            };
+            if (pair_view) {
+                allocation_controls(selected_pairs_, parent_view_ ? &AllocationExclusions::parent_pairs
+                                                                 : &AllocationExclusions::affinity_pairs);
+            } else {
+                allocation_controls(selected_, &AllocationExclusions::oath_members);
+            }
+        }
     }
 
     // 缓存列表行；快照版本变化时才替换指针，管理页面不构造隐藏的武将列表。
@@ -1705,7 +1815,7 @@ void App::render() {
     auto& affinity_rows = cached_affinity_rows_;
     auto& relation_circle_rows = cached_circle_rows_;
     RowsKey rows_key{memory_.snapshot_revision(),
-                    city_management_view_ ? 5 : governor_management_view_ ? 4 :
+                    parent_view_ ? 6 : city_management_view_ ? 5 : governor_management_view_ ? 4 :
                     relation_circle_view_ ? 3 : affinity_view_ ? 2 : oath_view_ ? 1 : 0,
                     filter_, faction_filter_, officer_city_filter_selected_, selected_};
     if (!rows_cache_key_ || *rows_cache_key_ != rows_key) {
@@ -1735,9 +1845,9 @@ void App::render() {
             }
             relation_circle_rows.push_back(std::move(visible_circle));
         }
-    } else if (affinity_view_) {
-        affinity_rows.reserve(affinity_groups_.size());
-        for (const auto& affinity_group : affinity_groups_) {
+    } else if (pair_view) {
+        affinity_rows.reserve(pair_groups.size());
+        for (const auto& affinity_group : pair_groups) {
             const Officer* primary = memory_.find_officer(affinity_group.primary_id);
             if (!primary) {
                 continue;
@@ -1802,19 +1912,23 @@ void App::render() {
             ImGuiTableFlags_SortMulti | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp;
         const float table_height = std::max(1.0F, ImGui::GetContentRegionAvail().y);
         const int officer_column_count = relation_circle_view_ ? 15 : 13;
+        const bool relation_management = pair_view || oath_view_;
         if (ImGui::BeginTable(
-                "officers", officer_column_count, flags, ImVec2(0.0F, table_height))) {
+                relation_management ? "relationship_officers" : "officers",
+                officer_column_count, flags, ImVec2(0.0F, table_height))) {
             ImGui::TableSetupScrollFreeze(0, 1);
             ImGui::TableSetupColumn(
-                "选择",
+                relation_management ? "选择 / 分配" : "选择",
                 ImGuiTableColumnFlags_NoSort | ImGuiTableColumnFlags_WidthFixed,
-                ui::scaled(54.0F),
+                relation_management ? ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.x +
+                                          ImGui::CalcTextSize("已移除").x + ui::scaled(6.0F)
+                                    : ui::scaled(54.0F),
                 kColumnSelect);
             ImGui::TableSetupColumn(
-                affinity_view_ ? "主武将 / 相生武将" : "武将",
+                parent_view_ ? "父母 / 子女" : affinity_view_ ? "主武将 / 相生武将" : "武将",
                 relation_circle_view_ ? ImGuiTableColumnFlags_None
                                       : ImGuiTableColumnFlags_DefaultSort,
-                1.7F,
+                relation_management ? 2.5F : 1.7F,
                 kColumnName);
             if (relation_circle_view_) {
                 ImGui::TableSetupColumn(
@@ -1901,7 +2015,7 @@ void App::render() {
                                     return left.officer->id < right.officer->id;
                                 });
                         }
-                    } else if (affinity_view_) {
+                    } else if (pair_view) {
                         for (auto& group : affinity_rows) {
                             std::sort(group.related.begin(), group.related.end(), ordered_before);
                         }
@@ -1918,7 +2032,7 @@ void App::render() {
             }
             // 从关系页带回的勾选项需要排在普通列表最前。stable_partition 只把
             // 已选/未选分区，不破坏各区内部刚刚得到的属性排序顺序。
-            if (!relation_circle_view_ && !affinity_view_ && !oath_view_ &&
+            if (!relation_circle_view_ && !pair_view && !oath_view_ &&
                 !selected_.empty() && rows_need_sort_) {
                 std::stable_partition(rows.begin(), rows.end(), [&](const Officer* officer) {
                     return selected_.contains(officer->id);
@@ -1930,7 +2044,25 @@ void App::render() {
             // 漏改。relation_label 用于显示“自己 / 主武将 / 相生武将”等灰色说明。
             const auto render_officer_columns = [&](const Officer& officer,
                                                     const char* relation_label,
-                                                    const RelationCircleMember* circle_member) {
+                                                    const RelationCircleMember* circle_member,
+                                                    bool excluded = false,
+                                                    bool partial = false) {
+                // 在复选框旁固定显示状态，武将名再长也不会挤掉标记。整组仅部分
+                // 移除时保留主行底色，以免把其他子项误认为也已移除。
+                if (excluded || partial) {
+                    ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg,
+                        partial ? IM_COL32(145, 90, 12, 255) : ImGui::GetColorU32(exclusion_color), 0);
+                    ImGui::SameLine();
+                    ImGui::TextColored(ImVec4(1, 1, 1, 1), "%s", partial ? "部分" : "已移除");
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("%s", partial ? "仅下方标记为已移除的关系不参与分配。"
+                                                        : "仅智能分配忽略此关系，游戏关系不变。");
+                    }
+                }
+                if (excluded) {
+                    ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, IM_COL32(255, 221, 188, 255));
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.40F, 0.14F, 0.045F, 1.0F));
+                }
                 ImGui::TableSetColumnIndex(1);
                 ImGui::TextUnformatted(officer.name.c_str());
                 if (officer.is_player) {
@@ -1970,7 +2102,7 @@ void App::render() {
                 ImGui::TableSetColumnIndex(6 + circle_column_offset);
                 if (officer.relation_count == 0) {
                     ImGui::TextDisabled("—");
-                } else if (affinity_view_ || oath_view_) {
+                } else if (pair_view || oath_view_) {
                     ImGui::Text("%zu", officer.relation_count);
                 } else {
                     const std::string count =
@@ -1997,6 +2129,7 @@ void App::render() {
                 ImGui::Text("%u", static_cast<unsigned>(officer.politics));
                 ImGui::TableSetColumnIndex(12 + circle_column_offset);
                 ImGui::Text("%u", static_cast<unsigned>(officer.loyalty));
+                if (excluded) ImGui::PopStyleColor();
             };
 
             // PushID 用武将 ID 建立独立控件命名空间。所有复选框可继续叫
@@ -2013,7 +2146,8 @@ void App::render() {
                         selected_.erase(officer.id);
                     }
                 }
-                render_officer_columns(officer, nullptr, nullptr);
+                render_officer_columns(officer, nullptr, nullptr,
+                    oath_view_ && exclusions.oath_members.contains(officer.id));
                 ImGui::PopID();
             };
 
@@ -2070,17 +2204,22 @@ void App::render() {
                 }
             // 相生视图：标题展示“主武将 - 已用格/上限”，主武将复选框选择本组
             // 全部关系，子行复选框只选择一对。相同 pair key 在其他组会同步勾选。
-            } else if (affinity_view_) {
+            } else if (pair_view) {
                 for (std::size_t group_index = 0; group_index < affinity_rows.size();
                      ++group_index) {
                     const auto& group = affinity_rows[group_index];
                     ImGui::PushID("affinity_group");
                     ImGui::PushID(static_cast<int>(group.primary->id));
 
-                    const std::size_t primary_affinity_count = affinity_counts[group.primary->id];
-                    const std::string title = group.primary->name + " - " +
-                                              std::to_string(primary_affinity_count) + "/" +
-                                              std::to_string(group.primary->affinity_capacity());
+                    const auto primary_affinity_count =
+                        parent_view_ ? 0U : affinity_counts[group.primary->id];
+                    const bool father = parent_view_ &&
+                        group.related.front()->father_address == group.primary->address;
+                    const std::string title = parent_view_
+                        ? group.primary->name + (father ? " · 父亲 · " : " · 母亲 · ") +
+                          std::to_string(group.related.size()) + " 名子女"
+                        : group.primary->name + " - " + std::to_string(primary_affinity_count) +
+                          "/" + std::to_string(group.primary->affinity_capacity());
                     ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
                     ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, IM_COL32(224, 232, 240, 255));
                     ImGui::TableSetColumnIndex(0);
@@ -2088,42 +2227,44 @@ void App::render() {
                         title.c_str(),
                         false,
                         ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap);
-                    ImGui::TableSetColumnIndex(10);
-                    const bool primary_full =
-                        primary_affinity_count >=
-                        static_cast<std::size_t>(group.primary->affinity_capacity());
-                    ImGui::BeginDisabled(primary_full);
-                    // 弹窗候选人由内存层先按动态仇敌/现有金兰配偶等规则过滤；UI
-                    // 再提供搜索、阵营和容量提示。主武将相生栏已满时禁止打开。
-                    if (ImGui::SmallButton("+ 添加相生")) {
-                        std::vector<std::uint16_t> candidate_ids;
-                        OperationResult result =
-                            memory_.read_affinity_candidates(group.primary->id, candidate_ids, true);
-                        if (result.ok) {
-                            reset_affinity_add();
-                            affinity_add_primary_id_ = group.primary->id;
-                            affinity_add_candidates_.insert(
-                                candidate_ids.begin(), candidate_ids.end());
-                            open_affinity_add_popup = true;
+                    if (affinity_view_) {
+                        ImGui::TableSetColumnIndex(10);
+                        const bool primary_full =
+                            primary_affinity_count >=
+                            static_cast<std::size_t>(group.primary->affinity_capacity());
+                        ImGui::BeginDisabled(primary_full);
+                        // 弹窗候选人由内存层先按动态仇敌/现有金兰配偶等规则过滤；UI
+                        // 再提供搜索、阵营和容量提示。主武将相生栏已满时禁止打开。
+                        if (ImGui::SmallButton("+ 添加相生")) {
+                            std::vector<std::uint16_t> candidate_ids;
+                            OperationResult result =
+                                memory_.read_affinity_candidates(group.primary->id, candidate_ids, true);
+                            if (result.ok) {
+                                reset_affinity_add();
+                                affinity_add_primary_id_ = group.primary->id;
+                                affinity_add_candidates_.insert(
+                                    candidate_ids.begin(), candidate_ids.end());
+                                open_affinity_add_popup = true;
+                            }
+                            set_status(std::move(result));
                         }
-                        set_status(std::move(result));
-                    }
-                    ImGui::EndDisabled();
-                    if (primary_full && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                        ImGui::SetTooltip(
-                            "%s的相生栏已满（%zu/%d）。",
-                            group.primary->name.c_str(),
-                            primary_affinity_count,
-                            group.primary->affinity_capacity());
+                        ImGui::EndDisabled();
+                        if (primary_full && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                            ImGui::SetTooltip(
+                                "%s的相生栏已满（%zu/%d）。",
+                                group.primary->name.c_str(),
+                                primary_affinity_count,
+                                group.primary->affinity_capacity());
+                        }
                     }
 
                     std::vector<std::uint32_t> group_keys;
                     group_keys.reserve(group.related.size());
                     bool all_selected = true;
                     for (const Officer* related : group.related) {
-                        const auto key = affinity_pair_key(group.primary->id, related->id);
+                        const auto key = relation_pair_key(group.primary->id, related->id);
                         group_keys.push_back(key);
-                        all_selected = all_selected && selected_affinities_.contains(key);
+                        all_selected = all_selected && selected_pairs_.contains(key);
                     }
                     ImGui::PushID("primary");
                     ImGui::TableNextRow();
@@ -2133,31 +2274,37 @@ void App::render() {
                     if (ImGui::Checkbox("##select_group", &select_group)) {
                         for (const auto key : group_keys) {
                             if (select_group) {
-                                selected_affinities_.insert(key);
+                                selected_pairs_.insert(key);
                             } else {
-                                selected_affinities_.erase(key);
+                                selected_pairs_.erase(key);
                             }
                         }
                     }
-                    const std::string primary_label =
+                    const std::string primary_label = parent_view_ ? (father ? "父亲" : "母亲") :
                         "主武将 · " + std::to_string(group.related.size()) + " 相生";
-                    render_officer_columns(*group.primary, primary_label.c_str(), nullptr);
+                    const auto removed_count = static_cast<std::size_t>(
+                        std::count_if(group_keys.begin(), group_keys.end(),
+                            [&](auto key) { return excluded_pairs.contains(key); }));
+                    const bool all_removed = removed_count == group_keys.size();
+                    render_officer_columns(*group.primary, primary_label.c_str(), nullptr,
+                                           all_removed, removed_count > 0 && !all_removed);
                     ImGui::PopID();
 
                     for (const Officer* related : group.related) {
                         ImGui::PushID(static_cast<int>(related->id));
                         ImGui::TableNextRow();
                         ImGui::TableSetColumnIndex(0);
-                        const auto key = affinity_pair_key(group.primary->id, related->id);
-                        bool checked = selected_affinities_.contains(key);
+                        const auto key = relation_pair_key(group.primary->id, related->id);
+                        bool checked = selected_pairs_.contains(key);
                         if (ImGui::Checkbox("##selected_pair", &checked)) {
                             if (checked) {
-                                selected_affinities_.insert(key);
+                                selected_pairs_.insert(key);
                             } else {
-                                selected_affinities_.erase(key);
+                                selected_pairs_.erase(key);
                             }
                         }
-                        render_officer_columns(*related, "相生武将", nullptr);
+                        render_officer_columns(*related, parent_view_ ? "子女" : "相生武将",
+                                               nullptr, excluded_pairs.contains(key));
                         ImGui::PopID();
                     }
                     ImGui::PopID();
@@ -2439,7 +2586,7 @@ void App::render() {
             for (const auto& officer : memory_.officers()) {
                 if (!selecting_primary &&
                     (!affinity_add_candidates_.contains(officer.id) || officer.id == primary->id ||
-                     existing_affinity_pairs.contains(affinity_pair_key(primary->id, officer.id)))) {
+                     existing_affinity_pairs.contains(relation_pair_key(primary->id, officer.id)))) {
                     continue;
                 }
                 if (!affinity_add_faction_.empty() && officer.faction != affinity_add_faction_) {
@@ -3214,6 +3361,11 @@ void App::render() {
                                "口与相性分配散人。未勾选城市完全不动。");
         ImGui::PopTextWrapPos();
 
+        if (!exclusions.empty()) {
+            ImGui::TextColored(exclusion_color, "本次分配忽略相生 %zu 对、金兰成员 %zu 名、亲子 %zu 对。可在对应管理页恢复。",
+                exclusions.affinity_pairs.size(), exclusions.oath_members.size(),
+                exclusions.parent_pairs.size());
+        }
         const bool governor_weights_valid = render_governor_weight_config(
             "governor_score_config", city_management_config_);
 
@@ -3455,7 +3607,7 @@ void App::render() {
                 "执行智能分配", ImVec2(execute_button_width, execute_button_height))) {
             OperationResult result = after_edit(memory_.auto_manage_cities(
                 city_management_selected_, city_management_resources_,
-                city_management_preserve_governors_, city_management_config_));
+                city_management_preserve_governors_, city_management_config_, allocation_exclusions_));
             if (result.ok) {
                 std::vector<CityInfo> refreshed_cities;
                 const OperationResult refreshed = memory_.read_player_cities(refreshed_cities);
@@ -3679,10 +3831,10 @@ void App::render() {
             footer_meta = "当前显示 " + std::to_string(relation_circle_rows.size()) +
                           " 个关系圈 / " + std::to_string(rows.size()) +
                           " 名  ·  已选 " + std::to_string(selected_.size()) + " 名";
-        } else if (affinity_view_) {
+        } else if (pair_view) {
             footer_meta = "当前显示 " + std::to_string(affinity_rows.size()) +
-                          " 名主武将  ·  已选 " +
-                          std::to_string(selected_affinities_.size()) + " 组相生";
+                          (parent_view_ ? " 组亲子  ·  已选 " : " 名主武将  ·  已选 ") +
+                          std::to_string(selected_pairs_.size()) + (parent_view_ ? " 对亲子" : " 组相生");
         } else if (oath_view_) {
             footer_meta = "当前显示 " + std::to_string(grouped_rows.size()) + " 组 / " +
                           std::to_string(rows.size()) + " 名  ·  已选 " +
