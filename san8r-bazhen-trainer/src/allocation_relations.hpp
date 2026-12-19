@@ -7,6 +7,12 @@
 
 namespace bazhen {
 
+// 输入已应用分配移除的完整武将快照，按页面筛选重算圈子、类型和关系值。
+OperationResult build_relation_circles(
+    const std::vector<Officer>& officers,
+    const std::unordered_set<std::uint16_t>& included_ids,
+    std::vector<RelationCircle>& output);
+
 inline std::uint32_t relation_pair_key(std::uint16_t left, std::uint16_t right) {
     if (left > right) std::swap(left, right);
     return (static_cast<std::uint32_t>(left) << 16) | right;

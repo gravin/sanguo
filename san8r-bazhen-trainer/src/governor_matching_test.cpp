@@ -150,7 +150,11 @@ void test_rear_governor_eligibility() {
             check(bazhen::governor_candidate_allowed(officer, TestCityType::Frontline),
                   "frontline candidates are unaffected");
             check(bazhen::governor_candidate_allowed(officer, TestCityType::NearFrontline) ==
-                      (leadership < 90 && martial < 90), "support governor fixed stat boundary");
+                      (leadership < 90 && martial < 90), "unassigned support governor boundary");
+            check(bazhen::governor_candidate_allowed(officer, TestCityType::NearFrontline, true),
+                  "officers already allocated to support bypass both limits");
+            check(bazhen::governor_candidate_allowed(officer, TestCityType::Rear, true) ==
+                      (leadership < 85 && martial < 85), "local rear candidates still have limits");
         }
     }
     // 全能高分武将仍可匹配前线；后方只能选合格者，不通过降分来软约束。
@@ -166,7 +170,8 @@ void test_rear_governor_eligibility() {
         for (std::size_t officer = 0; officer < officers.size(); ++officer) {
             const auto& candidate = officers[officer];
             if ((candidate.assigned_city >= 0 && candidate.assigned_city != static_cast<int>(city)) ||
-                !bazhen::governor_candidate_allowed(candidate, types[city])) continue;
+                !bazhen::governor_candidate_allowed(candidate, types[city],
+                    candidate.assigned_city == static_cast<int>(city))) continue;
             candidates.push_back({officer, city, bazhen::governor_matching_score(
                 officer == 1 ? 7000 : 10000, 100, 100000)});
         }
@@ -198,7 +203,8 @@ void test_support_governor_eligibility() {
         for (std::size_t officer = 0; officer < officers.size(); ++officer) {
             const auto& candidate = officers[officer];
             if ((candidate.assigned_city >= 0 && candidate.assigned_city != static_cast<int>(city)) ||
-                !bazhen::governor_candidate_allowed(candidate, types[city])) continue;
+                !bazhen::governor_candidate_allowed(candidate, types[city],
+                    candidate.assigned_city == static_cast<int>(city))) continue;
             candidates.push_back({officer, city, bazhen::governor_matching_score(
                 candidate.politics * 100, 100, 100000)});
         }
@@ -206,13 +212,37 @@ void test_support_governor_eligibility() {
     const auto matches = bazhen::match_governors(officers.size(), types.size(), candidates);
     check(matches.size() == 3, "three city tiers can fill with legal candidates");
     for (const auto& match : matches) {
-        check(match.officer == match.city,
-              "high score or existing city membership must not bypass support or rear thresholds");
+        check(match.city == 1 ? (match.officer == 3 || match.officer == 4)
+                              : match.officer == match.city,
+              "local support officers may exceed either limit and compete by score");
+    }
+    // 移除两位本城人选后，只有89/89的待分配者可以调入支援城，100/100仍只能任前线。
+    std::erase_if(candidates, [](const auto& edge) { return edge.officer >= 3; });
+    const auto external = bazhen::match_governors(officers.size(), types.size(), candidates);
+    check(external.size() == 3, "support can still recruit a qualified outsider");
+    for (const auto& match : external) {
+        check(match.officer == match.city, "unassigned support officers retain both limits");
     }
     std::erase_if(candidates, [](const auto& edge) { return edge.officer == 1 || edge.officer == 2; });
     const auto scarce = bazhen::match_governors(officers.size(), types.size(), candidates);
     check(scarce.size() == 1 && scarce.front().city == 0,
           "no legal support candidate must not trigger high-stat fallback");
+}
+
+void test_xiangyang_governor() {
+    // 同等相性下，李世民随关系圈先到襄阳时可以凭评分胜出，仍在人员池时不能外调。
+    const TestOfficer li{2068, 92, 81, 90, 100, 92, {}, -1};
+    const TestOfficer pang{829, 80, 33, 98, 91, 69, {}, -1};
+    for (bool li_local : {false, true}) {
+        std::vector<GovernorCandidate> candidates;
+        if (bazhen::governor_candidate_allowed(li, TestCityType::NearFrontline, li_local))
+            candidates.push_back({0, 0, bazhen::governor_matching_score(9220, 70)});
+        if (bazhen::governor_candidate_allowed(pang, TestCityType::NearFrontline, false))
+            candidates.push_back({1, 0, bazhen::governor_matching_score(7855, 70)});
+        const auto matches = bazhen::match_governors(2, 1, candidates);
+        check(matches.size() == 1 && matches.front().officer == (li_local ? 0U : 1U),
+              "Xiangyang appointment must honor pre-match allocation");
+    }
 }
 
 void test_global_choice() {
@@ -466,6 +496,7 @@ int main() {
         test_rear_wangzuo_circle_eligibility();
         test_rear_governor_eligibility();
         test_support_governor_eligibility();
+        test_xiangyang_governor();
         test_global_choice();
         test_coverage_and_eligibility();
         test_scoring();

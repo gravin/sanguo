@@ -96,6 +96,51 @@ void test_affinity() {
           "restoration must not duplicate edges");
 }
 
+void test_circle_display() {
+    auto officers = make_officers();
+    for (auto& officer : officers) officer.historical_faction = "—";
+    officers[4].father_address = 100;
+    const std::vector<Edge> dynamic{{100, 101, 1}, {102, 103, 2}};
+    const std::vector<Edge> fixed{{100, 102, 2}};
+    std::vector<RelationCircle> circles;
+    const std::unordered_set<std::uint16_t> all{10, 11, 12, 13, 14};
+    const auto rebuild = [&](const AllocationExclusions& settings) {
+        rebuild_officer_relations(officers, dynamic, fixed, settings);
+        check(build_relation_circles(officers, all, circles).ok, "build circle display");
+    };
+    rebuild({});
+    check(circles.size() == 1 && circles[0].members.size() == 5 &&
+          circles[0].members.front().relationship_value == 11,
+          "the original affinity joins both groups and the child");
+    AllocationExclusions settings;
+    settings.affinity_pairs.insert(relation_pair_key(10, 12));
+    settings.parent_pairs.insert(relation_pair_key(10, 14));
+    rebuild(settings);
+    check(circles.size() == 3 && circles[0].members.size() == 2 &&
+          circles[1].members.size() == 2 && circles[2].unassigned,
+          "removed bridge and parent split the original circle");
+    const auto& ruler = circles[0].members[0];
+    const auto& adviser = circles[1].members[0];
+    check(ruler.officer_id == 10 && ruler.type == RelationCircleMemberType::Oath &&
+          ruler.relationship_value == 5 && ruler.relations.size() == 1 &&
+          ruler.relations.front().related_id == 11, "ruler details and score exclude both pairs");
+    check(adviser.officer_id == 12 && adviser.type == RelationCircleMemberType::Spouse &&
+          adviser.relationship_value == 3 && adviser.relations.size() == 1 &&
+          adviser.relations.front().related_id == 13, "adviser retains spouse only");
+    check(circles[2].members.front().relations.empty(), "child details are empty");
+    settings.oath_members.insert(11);
+    officers[0].historical_faction = officers[1].historical_faction = "team";
+    rebuild(settings);
+    check(circles[1].historical_only && circles[1].members.front().relationship_value == 1 &&
+          circles[1].members.front().relations.empty(), "ignored oath permits historical fallback");
+    check(build_relation_circles(officers, {12}, circles).ok && circles.size() == 1 &&
+          circles.front().unassigned && circles.front().members.front().relations.size() == 1,
+          "scope narrows circle membership without losing unexcluded direct relations");
+    rebuild({});
+    check(circles.size() == 1 && circles[0].members.size() == 5,
+          "restoration merges circles without stale entries");
+}
+
 void test_oath() {
     auto plan = make_officers();
     const std::vector<Edge> dynamic{{100, 101, 1}, {101, 102, 1}, {100, 102, 1}, {101, 103, 2}};
@@ -144,6 +189,7 @@ int main() {
     try {
         test_persistent_exclusions();
         test_affinity();
+        test_circle_display();
         test_oath();
         test_parents();
         std::cout << "PASS allocation relationship exclusions and restoration\n";

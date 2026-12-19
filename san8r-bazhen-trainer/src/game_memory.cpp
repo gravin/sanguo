@@ -1550,6 +1550,15 @@ OperationResult GameMemory::appoint_governor(
     return {true, std::move(message)};
 }
 
+const std::vector<Officer>& GameMemory::allocation_snapshot(
+    const AllocationExclusions& exclusions, std::vector<Officer>& storage) const {
+    if (exclusions.empty()) return officers_;
+    storage = officers_;
+    rebuild_officer_relations(storage, snapshot_dynamic_relations_, snapshot_fixed_relations_,
+                              exclusions);
+    return storage;
+}
+
 OperationResult GameMemory::auto_manage_cities(
     const std::unordered_set<std::uint16_t>& city_ids,
     bool redistribute_resources,
@@ -1678,6 +1687,7 @@ OperationResult GameMemory::auto_manage_cities(
         std::size_t maximum_count{};
         std::optional<int> compatibility;
         std::uintptr_t new_governor{};
+        bool governor_was_assigned_here{};
         std::uint32_t new_gold{};
         std::uint32_t new_supplies{};
         std::uint32_t new_troops{};
@@ -1731,13 +1741,8 @@ OperationResult GameMemory::auto_manage_cities(
     // 在完整快照副本上先过滤原始边，再判定亲子召唤方向、最强关系及核心排序。
     // 后续扩圈、太守关系加分、两轮军师匹配都只读取这份规划数据。
     std::vector<Officer> allocation_officers;
-    if (!exclusions.empty()) {
-        allocation_officers = officers_;
-        rebuild_officer_relations(allocation_officers, snapshot_dynamic_relations_,
-                                  snapshot_fixed_relations_, exclusions);
-    }
     std::vector<PlannedOfficer> pool;
-    const auto& candidates = exclusions.empty() ? officers_ : allocation_officers;
+    const auto& candidates = allocation_snapshot(exclusions, allocation_officers);
     for (const auto& officer : candidates) {
         if (officer.force_address != player_force ||
             !city_index_by_address.contains(officer.city_address)) {
@@ -1883,9 +1888,12 @@ OperationResult GameMemory::auto_manage_cities(
     const auto set_governor = [&](std::size_t officer_index,
                                   std::size_t city_index,
                                   std::uint16_t status) {
+        // 任命会把外调者也放进本城。写入前复核必须沿用任命前的归属。
+        const bool already_here = pool[officer_index].assigned_city == static_cast<int>(city_index);
         if (!assign_to_city(officer_index, city_index)) {
             return false;
         }
+        cities[city_index].governor_was_assigned_here = already_here;
         pool[officer_index].new_status = status;
         is_governor[officer_index] = true;
         cities[city_index].new_governor = pool[officer_index].source->address;
@@ -2260,7 +2268,7 @@ OperationResult GameMemory::auto_manage_cities(
             const bool unassigned = pool[index].assigned_city < 0;
             if ((!already_here && !unassigned) || is_governor[index] ||
                 pool[index].immovable ||
-                !governor_candidate_allowed(*pool[index].source, city.type) ||
+                !governor_candidate_allowed(*pool[index].source, city.type, already_here) ||
                 (unassigned && city.assigned.size() >= city.maximum_count)) {
                 continue;
             }
@@ -2412,8 +2420,9 @@ OperationResult GameMemory::auto_manage_cities(
                 return {false, "最终太守不在目标城市，未写入任何数据。"};
             }
             const auto& governor = pool[governor_found->second];
-            if (!governor.immovable && !governor_candidate_allowed(*governor.source, city.type)) {
-                return {false, "新任太守统武超限（支援须均<90，后方须均<85），未写入任何数据。"};
+            if (!governor.immovable && !governor_candidate_allowed(
+                    *governor.source, city.type, city.governor_was_assigned_here)) {
+                return {false, "新任太守统武超限（支援外调须均<90，后方须均<85），未写入任何数据。"};
             }
         }
         planned_total += city.assigned.size();
@@ -2784,7 +2793,7 @@ OperationResult GameMemory::auto_manage_cities(
         if ((city.type == CityType::Rear || city.type == CityType::NearFrontline) && !city.new_governor) {
             message << "；" << kCityNames[city.source->id]
                     << "未匹配到合格太守，保持空缺（"
-                    << (city.type == CityType::Rear ? "后方要求统率、武力均<85" : "支援要求统率、武力均<90")
+                    << (city.type == CityType::Rear ? "后方要求统率、武力均<85" : "支援外调要求统率、武力均<90，本轮已分入本城者不限")
                     << "）";
         }
     }
@@ -3100,27 +3109,35 @@ OperationResult GameMemory::read_relation_circles(
 
 OperationResult GameMemory::read_relation_circles(
     std::vector<RelationCircle>& output,
-    const std::unordered_set<std::uint16_t>& included_ids) const {
-    output.clear();
+    const std::unordered_set<std::uint16_t>& included_ids,
+    const AllocationExclusions& exclusions) const {
     if (!attached()) {
+        output.clear();
         return {false, "尚未连接游戏。"};
     }
+    std::vector<Officer> storage;
+    return build_relation_circles(allocation_snapshot(exclusions, storage), included_ids, output);
+}
 
+OperationResult build_relation_circles(
+    const std::vector<Officer>& officers,
+    const std::unordered_set<std::uint16_t>& included_ids,
+    std::vector<RelationCircle>& output) {
+    output.clear();
     // 方向用完整快照中预先计算的召唤邻居，实际成圈只允许当前筛选范围内的人。
-    // 关系显示和关系值仍使用原来的双向关系快照。
     std::unordered_map<std::uint16_t, std::size_t> index_by_id;
     index_by_id.reserve(included_ids.size());
-    for (std::size_t index = 0; index < officers_.size(); ++index) {
-        if (included_ids.contains(officers_[index].id)) {
-            index_by_id.emplace(officers_[index].id, index);
+    for (std::size_t index = 0; index < officers.size(); ++index) {
+        if (included_ids.contains(officers[index].id)) {
+            index_by_id.emplace(officers[index].id, index);
         }
     }
-    CircleAdjacency adjacency(officers_.size());
+    CircleAdjacency adjacency(officers.size());
     std::vector<std::size_t> circle_candidates;
     for (const auto& [id, index] : index_by_id) {
         (void)id;
         circle_candidates.push_back(index);
-        for (const auto related_id : officers_[index].circle_summon_ids) {
+        for (const auto related_id : officers[index].circle_summon_ids) {
             const auto related = index_by_id.find(related_id);
             if (related != index_by_id.end() && related->second != index) {
                 adjacency[index].push_back(related->second);
@@ -3129,11 +3146,11 @@ OperationResult GameMemory::read_relation_circles(
     }
     std::sort(circle_candidates.begin(), circle_candidates.end(),
         [&](std::size_t left, std::size_t right) {
-            return circle_core_before(officers_[left], officers_[right]);
+            return circle_core_before(officers[left], officers[right]);
         });
     const auto hard_members = form_relation_circles(adjacency, circle_candidates);
     std::unordered_set<std::uint16_t> consumed;
-    consumed.reserve(officers_.size());
+    consumed.reserve(officers.size());
 
     const auto relation_detail = [](OfficerRelationType type) {
         struct Detail {
@@ -3156,7 +3173,7 @@ OperationResult GameMemory::read_relation_circles(
         return Detail{0, 0, RelationCircleMemberType::Teammate};
     };
     const auto five_stat_total = [&](std::uint16_t officer_id) {
-        const Officer& officer = officers_[index_by_id.at(officer_id)];
+        const Officer& officer = officers[index_by_id.at(officer_id)];
         return static_cast<int>(officer.leadership) + officer.martial +
                officer.intelligence + officer.politics + officer.charisma;
     };
@@ -3179,7 +3196,7 @@ OperationResult GameMemory::read_relation_circles(
         RelationCircle circle;
         circle.members.reserve(member_indexes.size());
         for (const auto member_index : member_indexes) {
-            const Officer& officer = officers_[member_index];
+            const Officer& officer = officers[member_index];
             consumed.insert(officer.id);
             int relationship_value = 0;
             int best_priority = 0;
@@ -3188,7 +3205,7 @@ OperationResult GameMemory::read_relation_circles(
                 if (member_index == other_index) {
                     continue;
                 }
-                const Officer& other = officers_[other_index];
+                const Officer& other = officers[other_index];
                 int pair_weight = 0;
                 int pair_priority = 0;
                 RelationCircleMemberType pair_type = RelationCircleMemberType::Teammate;
@@ -3216,7 +3233,7 @@ OperationResult GameMemory::read_relation_circles(
                     best_type = pair_type;
                 }
             }
-            circle.members.push_back({officer.id, best_type, relationship_value});
+            circle.members.push_back({officer.id, best_type, relationship_value, officer.relations});
         }
         sort_members(circle.members);
         output.push_back(std::move(circle));
@@ -3227,7 +3244,7 @@ OperationResult GameMemory::read_relation_circles(
     // “属于同一原始团队”，不随圈内人数累加，所以每个人固定为“战友 / 1”。
     std::unordered_set<std::uint16_t> grouped = consumed;
     std::unordered_map<std::string, std::vector<std::uint16_t>> historical_members;
-    for (const auto& officer : officers_) {
+    for (const auto& officer : officers) {
         if (included_ids.contains(officer.id) && !consumed.contains(officer.id) &&
             officer.historical_faction != "—" &&
             !officer.historical_faction.empty()) {
@@ -3245,7 +3262,7 @@ OperationResult GameMemory::read_relation_circles(
         circle.members.reserve(member_ids.size());
         for (const auto id : member_ids) {
             circle.members.push_back(
-                {id, RelationCircleMemberType::Teammate, 1});
+                {id, RelationCircleMemberType::Teammate, 1, officers[index_by_id.at(id)].relations});
             grouped.insert(id);
         }
         sort_members(circle.members);
@@ -3257,10 +3274,10 @@ OperationResult GameMemory::read_relation_circles(
     // 因为它还承担解释“筛选把原关系圈打散后，单独留下了谁”的作用。
     RelationCircle unassigned_circle;
     unassigned_circle.unassigned = true;
-    for (const auto& officer : officers_) {
+    for (const auto& officer : officers) {
         if (included_ids.contains(officer.id) && !grouped.contains(officer.id)) {
             unassigned_circle.members.push_back(
-                {officer.id, RelationCircleMemberType::Unassigned, 0});
+                {officer.id, RelationCircleMemberType::Unassigned, 0, officer.relations});
         }
     }
     if (!unassigned_circle.members.empty()) {

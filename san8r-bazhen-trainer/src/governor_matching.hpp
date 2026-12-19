@@ -18,9 +18,13 @@ namespace bazhen {
 // 智能分配的新任太守资格；固定阈值，不使用评分权重或目标平均值。
 // 已保留的现任太守、君主/都督等固定任职不参加候选筛选。
 template <typename OfficerType, typename CityTypeType>
-constexpr bool governor_candidate_allowed(const OfficerType& officer, CityTypeType type) {
+constexpr bool governor_candidate_allowed(const OfficerType& officer, CityTypeType type,
+                                          bool assigned_here_before_appointment = false) {
     if (type == CityTypeType::Rear) return officer.leadership < 85 && officer.martial < 85;
-    if (type == CityTypeType::NearFrontline) return officer.leadership < 90 && officer.martial < 90;
+    // 以本轮分配计划为准，不能用执行前的驻城或任命后的城市判断。
+    if (type == CityTypeType::NearFrontline && !assigned_here_before_appointment) {
+        return officer.leadership < 90 && officer.martial < 90;
+    }
     return true;
 }
 

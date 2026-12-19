@@ -253,6 +253,53 @@ std::string officer_talent_label(const Officer& officer) {
     return result;
 }
 
+std::string name_with_talents(const Officer& officer) {
+    const auto talents = officer_talent_label(officer);
+    return talents.empty() ? officer.name : officer.name + "（" + talents + "）";
+}
+
+void size_relation_popup(float height) {
+    const auto available = ImGui::GetMainViewport()->WorkSize;
+    const float margin = ui::scaled(16.0F);
+    ImGui::SetNextWindowSize(
+        ImVec2(std::min(ui::scaled(980.0F), available.x - margin),
+               std::min(ui::scaled(height), available.y - margin)), ImGuiCond_Appearing);
+}
+
+// 三种添加弹窗的主武将、候选人和关系明细共用末尾的奇才和能力列。
+void setup_relation_attributes(bool show_charisma) {
+    ImGui::TableSetupColumn("奇才", ImGuiTableColumnFlags_NoSort, 2.55F, kColumnTalent);
+    constexpr auto descending = ImGuiTableColumnFlags_PreferSortDescending;
+    ImGui::TableSetupColumn("统", descending, 0.5F, kColumnLeadership);
+    ImGui::TableSetupColumn("武", descending, 0.5F, kColumnMartial);
+    ImGui::TableSetupColumn("智", descending, 0.5F, kColumnIntelligence);
+    ImGui::TableSetupColumn("政", descending, 0.5F, kColumnPolitics);
+    if (show_charisma) ImGui::TableSetupColumn("魅力", descending, 0.65F, kColumnCharisma);
+}
+
+void render_relation_attributes(const Officer& officer, bool show_charisma) {
+    ImGui::TableNextColumn();
+    const auto talents = officer_talent_label(officer);
+    if (talents.empty()) {
+        ImGui::TextDisabled("—");
+    } else {
+        const auto width = ImGui::GetContentRegionAvail().x;
+        ImGui::TextUnformatted(talents.c_str());
+        if (ImGui::GetItemRectSize().x > width && ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", talents.c_str());
+        }
+    }
+    for (const auto value : {officer.leadership, officer.martial, officer.intelligence,
+                             officer.politics}) {
+        ImGui::TableNextColumn();
+        ImGui::Text("%u", static_cast<unsigned>(value));
+    }
+    if (show_charisma) {
+        ImGui::TableNextColumn();
+        ImGui::Text("%u", static_cast<unsigned>(officer.charisma));
+    }
+}
+
 std::string ascii_lower(std::string_view value) {
     // 搜索不区分英文字母大小写；中文 UTF-8 字节不经过 tolower 改写，仍可匹配。
     // 参数用 string_view 避免调用处为了只读而额外复制，返回 string 供后续 find。
@@ -443,6 +490,7 @@ OperationResult App::refresh_views(bool reread_officers) {
 }
 
 void App::filter_allocation_exclusions() {
+    circle_cache_key_.reset();
     auto& excluded = allocation_exclusions_;
     std::erase_if(excluded.affinity_pairs,
         [&](auto key) { return !snapshot_affinity_pairs_.contains(key); });
@@ -570,7 +618,7 @@ void App::render_oath_add_popup(bool open) {
     if (open) {
         ImGui::OpenPopup(title);
     }
-    ImGui::SetNextWindowSize(ImVec2(ui::scaled(820.0F), ui::scaled(570.0F)), ImGuiCond_Appearing);
+    size_relation_popup(570.0F);
     bool keep_open = true;
     if (ImGui::BeginPopupModal(title, &keep_open, ImGuiWindowFlags_NoSavedSettings)) {
         if (!memory_.attached()) {
@@ -629,7 +677,7 @@ void App::render_oath_add_popup(bool open) {
                 if (!selected_names.empty()) {
                     selected_names += "、";
                 }
-                selected_names += officer ? officer->name : "已失效武将";
+                selected_names += officer ? name_with_talents(*officer) : "已失效武将";
             }
             ImGui::TextWrapped("已选武将 %zu/4：%s", selected_ids.size(),
                 selected_names.empty() ? "未选择" : selected_names.c_str());
@@ -652,7 +700,7 @@ void App::render_oath_add_popup(bool open) {
                 ImGuiTableFlags_SortMulti | ImGuiTableFlags_SizingStretchProp;
             const float height = std::max(ui::scaled(120.0F),
                 ImGui::GetContentRegionAvail().y - ui::scaled(80.0F));
-            if (ImGui::BeginTable("oath_add_candidates", 11, flags, ImVec2(0.0F, height))) {
+            if (ImGui::BeginTable("oath_add_candidates", 12, flags, ImVec2(0.0F, height))) {
                 ImGui::TableSetupScrollFreeze(0, 1);
                 ImGui::TableSetupColumn("选择", ImGuiTableColumnFlags_WidthFixed |
                     ImGuiTableColumnFlags_NoSort, ui::scaled(54.0F), kColumnSelect);
@@ -664,16 +712,7 @@ void App::render_oath_add_popup(bool open) {
                     kColumnCompatibility);
                 ImGui::TableSetupColumn("金兰人数", ImGuiTableColumnFlags_PreferSortAscending, 0.9F,
                     kColumnOathGroupSize);
-                ImGui::TableSetupColumn("统", ImGuiTableColumnFlags_PreferSortDescending, 0.5F,
-                    kColumnLeadership);
-                ImGui::TableSetupColumn("武", ImGuiTableColumnFlags_PreferSortDescending, 0.5F,
-                    kColumnMartial);
-                ImGui::TableSetupColumn("智", ImGuiTableColumnFlags_PreferSortDescending, 0.5F,
-                    kColumnIntelligence);
-                ImGui::TableSetupColumn("政", ImGuiTableColumnFlags_PreferSortDescending, 0.5F,
-                    kColumnPolitics);
-                ImGui::TableSetupColumn("魅力", ImGuiTableColumnFlags_PreferSortDescending, 0.65F,
-                    kColumnCharisma);
+                setup_relation_attributes(true);
                 ImGui::TableHeadersRow();
                 if (ImGuiTableSortSpecs* specs = ImGui::TableGetSortSpecs()) {
                     std::sort(candidates.begin(), candidates.end(),
@@ -731,16 +770,7 @@ void App::render_oath_add_popup(bool open) {
                         } else {
                             ImGui::Text("%zu/4", group_size);
                         }
-                        ImGui::TableSetColumnIndex(6);
-                        ImGui::Text("%u", static_cast<unsigned>(officer.leadership));
-                        ImGui::TableSetColumnIndex(7);
-                        ImGui::Text("%u", static_cast<unsigned>(officer.martial));
-                        ImGui::TableSetColumnIndex(8);
-                        ImGui::Text("%u", static_cast<unsigned>(officer.intelligence));
-                        ImGui::TableSetColumnIndex(9);
-                        ImGui::Text("%u", static_cast<unsigned>(officer.politics));
-                        ImGui::TableSetColumnIndex(10);
-                        ImGui::Text("%u", static_cast<unsigned>(officer.charisma));
+                        render_relation_attributes(officer, true);
                         ImGui::PopID();
                     }
                 }
@@ -802,7 +832,7 @@ void App::reset_spouse_add() {
 void App::render_spouse_add_popup(bool open) {
     constexpr const char* title = "添加配偶圈##spouse_add";
     if (open) ImGui::OpenPopup(title);
-    ImGui::SetNextWindowSize(ImVec2(ui::scaled(860.0F), ui::scaled(600.0F)), ImGuiCond_Appearing);
+    size_relation_popup(600.0F);
     bool keep_open = true;
     if (ImGui::BeginPopupModal(title, &keep_open, ImGuiWindowFlags_NoSavedSettings)) {
         if (!memory_.attached()) {
@@ -827,7 +857,7 @@ void App::render_spouse_add_popup(bool open) {
             ImGui::TextUnformatted(primary ? "第二步：选择配偶武将" : "第一步：选择主武将");
             ImGui::TextDisabled("男性最多3位配偶，女性最多1位；保留已有婚姻，不在候选人之间建立关系。");
             if (primary) {
-                ImGui::Text("主武将：%s　可新增：%zu 人", primary->name.c_str(), spouse_add_slots_);
+                ImGui::Text("主武将：%s　可新增：%zu 人", name_with_talents(*primary).c_str(), spouse_add_slots_);
                 ImGui::SameLine();
                 if (ImGui::Button("重选主武将")) {
                     spouse_add_primary_id_.reset();
@@ -863,7 +893,7 @@ void App::render_spouse_add_popup(bool open) {
             for (const auto id : selected_ids) {
                 const auto* officer = memory_.find_officer(id);
                 if (!names.empty()) names += "、";
-                names += officer ? officer->name : "已失效武将";
+                names += officer ? name_with_talents(*officer) : "已失效武将";
             }
             ImGui::TextWrapped("已选配偶 %zu/%zu：%s", selected_ids.size(), spouse_add_slots_,
                                    names.empty() ? "未选择" : names.c_str());
@@ -884,7 +914,7 @@ void App::render_spouse_add_popup(bool open) {
             const float height = std::max(ui::scaled(120.0F),
                 ImGui::GetContentRegionAvail().y - ui::scaled(85.0F));
             std::optional<std::uint16_t> chosen_primary;
-            if (ImGui::BeginTable("spouse_add_candidates", 11, flags, ImVec2(0, height))) {
+            if (ImGui::BeginTable("spouse_add_candidates", 12, flags, ImVec2(0, height))) {
                 ImGui::TableSetupScrollFreeze(0, 1);
                 ImGui::TableSetupColumn("选择", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoSort,
                                         ui::scaled(54.0F), kColumnSelect);
@@ -893,11 +923,7 @@ void App::render_spouse_add_popup(bool open) {
                 ImGui::TableSetupColumn("所属阵营", 0, 1.4F, kColumnFaction);
                 ImGui::TableSetupColumn("历史阵营", 0, 1.3F, kColumnHistoricalFaction);
                 ImGui::TableSetupColumn("相性", 0, 0.6F, kColumnCompatibility);
-                ImGui::TableSetupColumn("统", ImGuiTableColumnFlags_PreferSortDescending, 0.5F, kColumnLeadership);
-                ImGui::TableSetupColumn("武", ImGuiTableColumnFlags_PreferSortDescending, 0.5F, kColumnMartial);
-                ImGui::TableSetupColumn("智", ImGuiTableColumnFlags_PreferSortDescending, 0.5F, kColumnIntelligence);
-                ImGui::TableSetupColumn("政", ImGuiTableColumnFlags_PreferSortDescending, 0.5F, kColumnPolitics);
-                ImGui::TableSetupColumn("魅力", ImGuiTableColumnFlags_PreferSortDescending, 0.65F, kColumnCharisma);
+                setup_relation_attributes(true);
                 ImGui::TableHeadersRow();
                 if (auto* specs = ImGui::TableGetSortSpecs()) {
                     std::sort(rows.begin(), rows.end(), [&](const Officer* a, const Officer* b) {
@@ -936,11 +962,7 @@ void App::render_spouse_add_popup(bool open) {
                         ImGui::TableSetColumnIndex(4); ImGui::TextUnformatted(officer.historical_faction.empty()
                             ? "—" : officer.historical_faction.c_str());
                         ImGui::TableSetColumnIndex(5); ImGui::Text("%u", unsigned(officer.compatibility));
-                        ImGui::TableSetColumnIndex(6); ImGui::Text("%u", unsigned(officer.leadership));
-                        ImGui::TableSetColumnIndex(7); ImGui::Text("%u", unsigned(officer.martial));
-                        ImGui::TableSetColumnIndex(8); ImGui::Text("%u", unsigned(officer.intelligence));
-                        ImGui::TableSetColumnIndex(9); ImGui::Text("%u", unsigned(officer.politics));
-                        ImGui::TableSetColumnIndex(10); ImGui::Text("%u", unsigned(officer.charisma));
+                        render_relation_attributes(officer, true);
                         ImGui::PopID();
                     }
                 }
@@ -1426,7 +1448,8 @@ void App::render() {
     const bool pair_view = affinity_view_ || parent_view_;
     const auto& pair_groups = parent_view_ ? parent_groups_ : affinity_groups_;
     constexpr ImVec4 exclusion_color{0.65F, 0.16F, 0.055F, 1.0F};
-    if ((pair_view || oath_view_ || city_management_view_) && !allocation_settings_error_.empty()) {
+    if ((pair_view || oath_view_ || relation_circle_view_ || city_management_view_) &&
+        !allocation_settings_error_.empty()) {
         ImGui::TextColored(exclusion_color, "%s 请检查后刷新。", allocation_settings_error_.c_str());
     }
     // 武将、金兰、相生、父子和关系圈页共用筛选；两个管理页绘制各自的专用面板。
@@ -1535,27 +1558,23 @@ void App::render() {
             ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
             ImGui::SetTooltip("城市筛选只在阵营选择当前势力时生效。");
         }
-        // 关系圈只在武将快照或筛选变化时重建；悬停、滚动和光标闪烁复用结果。
-        if (relation_circle_view_) {
+        // 筛选、快照或分配移除设置变化时才重建，刷新按钮也在本帧更新行数据。
+        const auto update_circles = [&] {
             RowsKey key{memory_.snapshot_revision(), 0, filter_, faction_filter_,
                         officer_city_filter_selected_, {}};
-            if (!circle_cache_key_ || *circle_cache_key_ != key) {
+            if (circle_cache_key_ && *circle_cache_key_ == key) return;
             std::unordered_set<std::uint16_t> filtered_ids;
             filtered_ids.reserve(memory_.officers().size());
             for (const auto& officer : memory_.officers()) {
-                if (matches_filter(officer)) {
-                    filtered_ids.insert(officer.id);
-                }
+                if (matches_filter(officer)) filtered_ids.insert(officer.id);
             }
-            const OperationResult rebuilt =
-                memory_.read_relation_circles(relation_circles_, filtered_ids);
-            if (!rebuilt.ok) {
-                relation_circles_.clear();
-            }
+            const auto rebuilt = memory_.read_relation_circles(
+                relation_circles_, filtered_ids, exclusions);
+            if (!rebuilt.ok) set_status(rebuilt);
             circle_cache_key_ = std::move(key);
             rows_cache_key_.reset();
-            }
-        }
+        };
+        if (relation_circle_view_) update_circles();
         continue_line("选择筛选结果   清空选择   已选 000 对亲子", ui::scaled(35.0F));
         // 在普通页选择可见武将；金兰页只要组内一人匹配就选整组；相生页只要
         // 主武将或任一关联武将匹配，就选中该主武将显示的全部关系。
@@ -1718,6 +1737,17 @@ void App::render() {
             if (ImGui::Button("刷新关系圈")) {
                 set_status(refresh_views());
                 selected_.clear();
+                update_circles();
+            }
+            if (!exclusions.empty()) {
+                ImGui::SameLine();
+                ImGui::TextColored(exclusion_color,
+                    "已应用分配移除 · 相生 %zu 对 · 金兰 %zu 人 · 亲子 %zu 对",
+                    exclusions.affinity_pairs.size(), exclusions.oath_members.size(),
+                    exclusions.parent_pairs.size());
+                help_marker("关系圈、关系值和明细均按智能分配设置计算。"
+                            "筛选只限定成圈范围，关系明细显示移除后保留的全部直接关系。"
+                            "查看游戏中的完整关系请到武将列表。");
             }
         } else {
             ImGui::BeginDisabled(!memory_.attached() || selected_.empty());
@@ -1776,7 +1806,7 @@ void App::render() {
                     exclusions = std::move(updated);
                     filter_allocation_exclusions();
                     selected.clear();
-                    set_status({true, remove ? "已保存到本地。智能分配将忽略所选关系，游戏关系保留。"
+                    set_status({true, remove ? "已保存到本地。智能分配与关系圈将忽略所选关系，游戏关系保留。"
                                              : "已恢复分配并保存到本地。"});
                 };
                 ImGui::BeginDisabled(!memory_.attached() ||
@@ -1797,7 +1827,7 @@ void App::render() {
                                                     : exclusion_color,
                     oath_view_ ? "已移除 %zu 名成员的金兰关系 · 本地保存" : "已移除 %zu 对 · 本地保存",
                     excluded.size());
-                help_marker("橙色行仅在智能分配中忽略，游戏关系保留，武将仍可调动和任职。"
+                help_marker("智能分配与关系圈都会忽略橙色行对应的关系，游戏关系保留，武将仍可调动和任职。"
                             "其他关系或选拔结果仍可能使双方同城。设置按武将 ID 保存，重连和重启后保留。");
             };
             if (pair_view) {
@@ -1995,6 +2025,9 @@ void App::render() {
                                                            left.member->type) -
                                                        relation_circle_type_rank(
                                                            right.member->type);
+                                        } else if (spec.ColumnUserID == kColumnRelations) {
+                                            compared = static_cast<int>(left.member->relations.size()) -
+                                                       static_cast<int>(right.member->relations.size());
                                         } else if (spec.ColumnUserID ==
                                                    kColumnRelationshipValue) {
                                             compared = left.member->relationship_value -
@@ -2056,7 +2089,7 @@ void App::render() {
                     ImGui::TextColored(ImVec4(1, 1, 1, 1), "%s", partial ? "部分" : "已移除");
                     if (ImGui::IsItemHovered()) {
                         ImGui::SetTooltip("%s", partial ? "仅下方标记为已移除的关系不参与分配。"
-                                                        : "仅智能分配忽略此关系，游戏关系不变。");
+                                                        : "智能分配与关系圈已忽略此关系，游戏关系不变。");
                     }
                 }
                 if (excluded) {
@@ -2100,13 +2133,15 @@ void App::render() {
                     ImGui::EndTooltip();
                 }
                 ImGui::TableSetColumnIndex(6 + circle_column_offset);
-                if (officer.relation_count == 0) {
+                const auto relation_count = circle_member ? circle_member->relations.size()
+                                                          : officer.relation_count;
+                if (relation_count == 0) {
                     ImGui::TextDisabled("—");
                 } else if (pair_view || oath_view_) {
-                    ImGui::Text("%zu", officer.relation_count);
+                    ImGui::Text("%zu", relation_count);
                 } else {
                     const std::string count =
-                        std::to_string(officer.relation_count) + "##relation_count";
+                        std::to_string(relation_count) + "##relation_count";
                     if (ImGui::TextLink(count.c_str())) {
                         relation_list_officer_id_ = officer.id;
                         open_relation_list_popup = true;
@@ -2366,24 +2401,36 @@ void App::render() {
         if (open_popup) {
             ImGui::OpenPopup(popup_name);
         }
-        ImGui::SetNextWindowSize(
-            ImVec2(ui::scaled(900.0F), ui::scaled(440.0F)), ImGuiCond_Appearing);
+        size_relation_popup(440.0F);
         bool keep_relation_list_open = true;
         if (ImGui::BeginPopupModal(
                 popup_name, &keep_relation_list_open, ImGuiWindowFlags_NoSavedSettings)) {
             const Officer* primary = memory_.find_officer(officer_id);
-            if (!primary) {
+            const auto* relations = primary ? &primary->relations : nullptr;
+            if (relation_circle_view_) {
+                // 明细取自当前成圈结果，避免再从原始武将数据读回已忽略的关系。
+                relations = nullptr;
+                for (const auto& circle : relation_circles_) {
+                    const auto found = std::find_if(circle.members.begin(), circle.members.end(),
+                        [&](const auto& member) { return member.officer_id == officer_id; });
+                    if (found != circle.members.end()) {
+                        relations = &found->relations;
+                        break;
+                    }
+                }
+            }
+            if (!primary || !relations) {
                 ImGui::TextUnformatted("武将数据已经失效，请关闭后刷新。");
             } else {
-                ImGui::Text("%s的关系（%zu）", primary->name.c_str(), primary->relation_count);
+                ImGui::Text("%s的关系（%zu）", name_with_talents(*primary).c_str(), relations->size());
                 ImGui::Separator();
                 struct RelationListRow {
                     OfficerRelationType type{};
                     const Officer* related{};
                 };
                 std::vector<RelationListRow> relation_rows;
-                relation_rows.reserve(primary->relations.size());
-                for (const auto& relation : primary->relations) {
+                relation_rows.reserve(relations->size());
+                for (const auto& relation : *relations) {
                     if (const Officer* related = memory_.find_officer(relation.related_id)) {
                         relation_rows.push_back({relation.type, related});
                     }
@@ -2398,7 +2445,7 @@ void App::render() {
                     ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing());
                 if (ImGui::BeginTable(
                         "relation_list_table",
-                        8,
+                        9,
                         relation_list_flags,
                         ImVec2(0.0F, relation_table_height))) {
                     ImGui::TableSetupScrollFreeze(0, 1);
@@ -2408,17 +2455,7 @@ void App::render() {
                     ImGui::TableSetupColumn(
                         "所属阵营", ImGuiTableColumnFlags_None, 1.5F, kColumnFaction);
                     ImGui::TableSetupColumn("城市", ImGuiTableColumnFlags_None, 0.9F, kColumnCity);
-                    ImGui::TableSetupColumn(
-                        "统", ImGuiTableColumnFlags_PreferSortDescending, 0.5F, kColumnLeadership);
-                    ImGui::TableSetupColumn(
-                        "武", ImGuiTableColumnFlags_PreferSortDescending, 0.5F, kColumnMartial);
-                    ImGui::TableSetupColumn(
-                        "智",
-                        ImGuiTableColumnFlags_PreferSortDescending,
-                        0.5F,
-                        kColumnIntelligence);
-                    ImGui::TableSetupColumn(
-                        "政", ImGuiTableColumnFlags_PreferSortDescending, 0.5F, kColumnPolitics);
+                    setup_relation_attributes(false);
                     ImGui::TableHeadersRow();
 
                     if (ImGuiTableSortSpecs* sort_specs = ImGui::TableGetSortSpecs()) {
@@ -2468,14 +2505,7 @@ void App::render() {
                         ImGui::TableSetColumnIndex(3);
                         ImGui::TextUnformatted(
                             row.related->city.empty() ? "—" : row.related->city.c_str());
-                        ImGui::TableSetColumnIndex(4);
-                        ImGui::Text("%u", static_cast<unsigned>(row.related->leadership));
-                        ImGui::TableSetColumnIndex(5);
-                        ImGui::Text("%u", static_cast<unsigned>(row.related->martial));
-                        ImGui::TableSetColumnIndex(6);
-                        ImGui::Text("%u", static_cast<unsigned>(row.related->intelligence));
-                        ImGui::TableSetColumnIndex(7);
-                        ImGui::Text("%u", static_cast<unsigned>(row.related->politics));
+                        render_relation_attributes(*row.related, false);
                         ImGui::PopID();
                         ImGui::PopID();
                     }
@@ -2500,7 +2530,7 @@ void App::render() {
     if (open_affinity_add_popup) {
         ImGui::OpenPopup(affinity_add_title);
     }
-    ImGui::SetNextWindowSize(ImVec2(ui::scaled(820.0F), ui::scaled(570.0F)), ImGuiCond_Appearing);
+    size_relation_popup(570.0F);
     bool keep_affinity_add_open = true;
     if (ImGui::BeginPopupModal(affinity_add_title, &keep_affinity_add_open,
             ImGuiWindowFlags_NoSavedSettings)) {
@@ -2521,7 +2551,7 @@ void App::render() {
                 ImGui::TextDisabled("没有现有相生的武将也可选择；相生栏已满者不可选。");
             } else {
                 const std::size_t primary_count = affinity_counts[primary->id];
-                ImGui::Text("主武将：%s", primary->name.c_str());
+                ImGui::Text("主武将：%s", name_with_talents(*primary).c_str());
                 ImGui::SameLine();
                 ImGui::TextDisabled("所属 %s  ·  当前相生 %zu/%d", primary->faction.c_str(),
                                     primary_count, primary->affinity_capacity());
@@ -2635,7 +2665,7 @@ void App::render() {
                 ImGuiTableFlags_SortMulti;
             // 弹窗候选表也支持点击任意属性列排序，包括“相生栏”列。
             if (ImGui::BeginTable(selecting_primary ? "affinity_add_primaries"
-                                                   : "affinity_add_candidates", 11, candidate_flags,
+                                                   : "affinity_add_candidates", 12, candidate_flags,
                     ImVec2(0.0F, candidate_table_height))) {
                 ImGui::TableSetupScrollFreeze(0, 1);
                 ImGui::TableSetupColumn(
@@ -2651,16 +2681,7 @@ void App::render() {
                                         kColumnCompatibility);
                 ImGui::TableSetupColumn("相生栏", ImGuiTableColumnFlags_PreferSortAscending, 0.8F,
                     kColumnAffinitySlots);
-                ImGui::TableSetupColumn("统", ImGuiTableColumnFlags_PreferSortDescending, 0.5F,
-                    kColumnLeadership);
-                ImGui::TableSetupColumn("武", ImGuiTableColumnFlags_PreferSortDescending, 0.5F,
-                    kColumnMartial);
-                ImGui::TableSetupColumn("智", ImGuiTableColumnFlags_PreferSortDescending, 0.5F,
-                    kColumnIntelligence);
-                ImGui::TableSetupColumn("政", ImGuiTableColumnFlags_PreferSortDescending, 0.5F,
-                    kColumnPolitics);
-                ImGui::TableSetupColumn("魅力", ImGuiTableColumnFlags_PreferSortDescending, 0.65F,
-                    kColumnCharisma);
+                setup_relation_attributes(true);
                 ImGui::TableHeadersRow();
 
                 // 相生栏先比较已用数；相等时比较上限。其他列复用 compare_officers。
@@ -2751,16 +2772,7 @@ void App::render() {
                         } else {
                             ImGui::Text("%zu/%d", count, candidate.affinity_capacity());
                         }
-                        ImGui::TableSetColumnIndex(6);
-                        ImGui::Text("%u", static_cast<unsigned>(candidate.leadership));
-                        ImGui::TableSetColumnIndex(7);
-                        ImGui::Text("%u", static_cast<unsigned>(candidate.martial));
-                        ImGui::TableSetColumnIndex(8);
-                        ImGui::Text("%u", static_cast<unsigned>(candidate.intelligence));
-                        ImGui::TableSetColumnIndex(9);
-                        ImGui::Text("%u", static_cast<unsigned>(candidate.politics));
-                        ImGui::TableSetColumnIndex(10);
-                        ImGui::Text("%u", static_cast<unsigned>(candidate.charisma));
+                        render_relation_attributes(candidate, true);
                         ImGui::PopID();
                     }
                 }
@@ -2772,7 +2784,7 @@ void App::render() {
                 const Officer* chosen = affinity_add_primary_id_
                                             ? memory_.find_officer(*affinity_add_primary_id_)
                                             : nullptr;
-                ImGui::Text("已选主武将：%s", chosen ? chosen->name.c_str() : "未选择");
+                ImGui::Text("已选主武将：%s", chosen ? name_with_talents(*chosen).c_str() : "未选择");
                 ImGui::SameLine();
                 ImGui::BeginDisabled(!chosen || affinity_counts[chosen->id] >=
                     static_cast<std::size_t>(chosen->affinity_capacity()));
@@ -3445,7 +3457,9 @@ void App::render() {
                     "金、兵粮规则不变，兵粮跟随最终兵数；关闭后不调整资源。");
         ImGui::SameLine();
         ImGui::Checkbox("不变更当前太守", &city_management_preserve_governors_);
-        help_marker("勾选后固定所选城市的现任太守；原本没有太守的城市仍会正常选拔。");
+        help_marker("勾选后固定所选城市的现任太守，空缺城市仍会选拔。"
+                    "支援城选太守时，本轮已分到该城的武将不限统率和武力，"
+                    "从待分配人员中调入的武将两项都须低于90。");
 
         const ImGuiTableFlags city_flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
             ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY |

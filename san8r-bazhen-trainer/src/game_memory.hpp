@@ -158,6 +158,8 @@ struct RelationCircleMember {
     std::uint16_t officer_id{};
     RelationCircleMemberType type{RelationCircleMemberType::Teammate};
     int relationship_value{};
+    // 与圈子使用同一份分配快照。筛选只改变成圈范围，不裁掉直接关系明细。
+    std::vector<OfficerRelation> relations;
 };
 
 struct RelationCircle {
@@ -298,10 +300,11 @@ public:
     OperationResult read_affinity_groups(std::vector<AffinityGroup>& output) const;
     // 生成只读关系圈：硬关系圈优先占用成员，剩余人员才按历史阵营成圈。
     OperationResult read_relation_circles(std::vector<RelationCircle>& output) const;
-    // 召唤方向按完整快照判定，再在限定集合内重新成圈，供界面筛选后实时重算。
+    // 先按智能分配的移除设置重建完整关系，再限定参与成圈的武将。
     OperationResult read_relation_circles(
         std::vector<RelationCircle>& output,
-        const std::unordered_set<std::uint16_t>& included_ids) const;
+        const std::unordered_set<std::uint16_t>& included_ids,
+        const AllocationExclusions& exclusions = {}) const;
     // 为“给主武将添加相生”弹窗找出仍可选择的候选武将。
     OperationResult read_affinity_candidates(
         std::uint16_t primary_id,
@@ -338,6 +341,9 @@ public:
     [[nodiscard]] const Officer* player_officer() const;
 
 private:
+    // 未设置移除时直接使用原快照，否则在调用方持有的副本上重算。
+    const std::vector<Officer>& allocation_snapshot(
+        const AllocationExclusions& exclusions, std::vector<Officer>& storage) const;
     std::uint64_t snapshot_revision_{};
     struct WartimeTacticianSelection {
         std::uint16_t officer_id{};
